@@ -1,36 +1,846 @@
 import sys
-from PySide6.QtWidgets import *
-from wbpp_purge.scanner.wbpp_scanner import Scanner
-from wbpp_purge.utils.explorer import reveal
+from pathlib import Path
+
+from PySide6.QtCore import QFileInfo, QSettings, Qt
+from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QPalette
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFileIconProvider,
+    QFrame,
+    QGroupBox,
+    QHeaderView,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QMenu,
+    QPushButton,
+    QRadioButton,
+    QStyle,
+    QStyleFactory,
+    QSlider,
+    QSpinBox,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from wbpp_purge.models.candidate import Candidate
+from wbpp_purge.purger import purge_candidates
+from wbpp_purge.utils.explorer import (
+    open_path,
+    reveal,
+    show_native_context_menu,
+)
+from wbpp_purge.workers.scan_worker import ScanWorker
+
+
 class MainWindow(QMainWindow):
-    def __init__(self):
-      super().__init__(); self.setWindowTitle('WBPP Purge Tool v0.1'); self.resize(1000,700)
-      w=QWidget(); self.setCentralWidget(w); l=QVBoxLayout(w)
-      self.path=QLineEdit(); b=QPushButton('Browse'); b.clicked.connect(self.browse)
-      h=QHBoxLayout(); h.addWidget(self.path); h.addWidget(b); l.addLayout(h)
-      self.cons=QRadioButton('Conservative'); self.cons.setToolTip('Deletes only obviously reproducible WBPP products.')
-      self.std=QRadioButton('Standard'); self.std.setChecked(True); self.std.setToolTip('Includes calibrated frames if source data exists.')
-      self.agg=QRadioButton('Aggressive'); self.agg.setToolTip('Keep only source data, masters and logs.')
-      [l.addWidget(x) for x in (self.cons,self.std,self.agg)]
-      r=QPushButton('Dry Run'); r.clicked.connect(self.run_scan); l.addWidget(r)
-      self.tree=QTreeWidget(); self.tree.setHeaderLabels(['Name','Size MB']); l.addWidget(self.tree)
-      self.tree.setContextMenuPolicy(3); self.tree.customContextMenuRequested.connect(self.ctx)
+    SETTINGS_PREFIX = "gui"
+
+    def __init__(self, settings=None):
+        super().__init__()
+        self.setWindowTitle("WBPP Purge Tool v0.1")
+        self.resize(1180, 820)
+        self.worker = None
+        self.current_profile = None
+        self._last_candidates = []
+        self._scan_cursor_active = False
+        self.settings = (
+            settings
+            if settings is not None
+            else QSettings(
+                QSettings.Format.NativeFormat,
+                QSettings.Scope.UserScope,
+                "WBPP Purge Tool",
+                "WBPP Purge Tool",
+            )
+        )
+        self._restoring_settings = True
+        self._display_mode = "light"
+        self._display_actions = {}
+        self._candidate_items = []
+        self._file_icons = {}
+        self._icon_provider = QFileIconProvider()
+        self._folder_icon = self._icon_provider.icon(
+            QFileIconProvider.IconType.Folder
+        )
+
+        central = QWidget()
+        central.setObjectName("mainSurface")
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(14)
+
+        heading = QHBoxLayout()
+        title_block = QVBoxLayout()
+        title = QLabel("WBPP Purge Tool")
+        title.setObjectName("pageTitle")
+        subtitle = QLabel("Review regenerable outputs before cleaning a project.")
+        subtitle.setProperty("muted", True)
+        title_block.addWidget(title)
+        title_block.addWidget(subtitle)
+        heading.addLayout(title_block)
+        heading.addStretch(1)
+        self.scan_button = QPushButton("Dry Run")
+        self.scan_button.setObjectName("scanButton")
+        self.scan_button.setIcon(
+            QApplication.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.scan_button.clicked.connect(self.run_scan)
+        heading.addWidget(self.scan_button)
+        layout.addLayout(heading)
+
+        project_group = QGroupBox("Project folder")
+        project_layout = QHBoxLayout(project_group)
+        self.path = QLineEdit()
+        self.path.setObjectName("projectPath")
+        self.path.setPlaceholderText("Choose a PixInsight project folder...")
+        browse_button = QPushButton("Browse")
+        browse_button.setIcon(
+            QApplication.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton)
+        )
+        browse_button.clicked.connect(self.browse)
+        project_layout.addWidget(self.path, 1)
+        project_layout.addWidget(browse_button)
+        layout.addWidget(project_group)
+
+        profile_group = QGroupBox("Purge profile")
+        profile_layout = QHBoxLayout(profile_group)
+        profile_layout.setSpacing(10)
+        self.profile_options = QButtonGroup(self)
+        self.profile_options.setExclusive(True)
+        self.cons = QRadioButton("Conservative")
+        self.cons.setObjectName("profileConservative")
+        self.cons.setToolTip(
+            "Includes registered, debayered, local_normalization, weights, and drizzle."
+        )
+        self.std = QRadioButton("Standard")
+        self.std.setObjectName("profileStandard")
+        self.std.setChecked(True)
+        self.std.setToolTip(
+            "Includes all Conservative outputs plus calibrated frames."
+        )
+        self.agg = QRadioButton("Aggressive")
+        self.agg.setObjectName("profileAggressive")
+        self.agg.setToolTip(
+            "Includes all currently recognized outputs; presently the same files as Standard."
+        )
+        descriptions = (
+            "registered, debayered, local_normalization, weights, drizzle",
+            "Conservative files plus calibrated",
+            "All recognized files (currently same as Standard)",
+        )
+        for button, description in zip(
+            (self.cons, self.std, self.agg), descriptions
+        ):
+            self.profile_options.addButton(button)
+            card = QFrame()
+            card.setObjectName("profileCard")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(12, 10, 12, 10)
+            card_layout.addWidget(button)
+            description_label = QLabel(description)
+            description_label.setProperty("muted", True)
+            description_label.setWordWrap(True)
+            card_layout.addWidget(description_label)
+            profile_layout.addWidget(card, 1)
+        layout.addWidget(profile_group)
+
+        self.status = QLabel("Choose a project folder and run a dry scan.")
+        self.status.setProperty("muted", True)
+        results_group = QGroupBox("Scan results")
+        results_layout = QVBoxLayout(results_group)
+        results_layout.addWidget(self.status)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Purge", "Name", "Size (MiB)"])
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setIndentation(20)
+        self.tree.setTreePosition(1)
+        self.tree.setExpandsOnDoubleClick(False)
+        self.tree.setMinimumHeight(260)
+        header = self.tree.header()
+        self.tree.headerItem().setTextAlignment(
+            2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.itemChanged.connect(self.update_selected_total)
+        self.tree.itemDoubleClicked.connect(self.handle_item_double_click)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.ctx)
+        results_layout.addWidget(self.tree, 1)
+        layout.addWidget(results_group, 1)
+
+        self.permanent_delete = QCheckBox(
+            "Permanently delete selected folders (cannot be undone)"
+        )
+        self.permanent_delete.setObjectName("permanentDelete")
+        self.permanent_delete.setChecked(True)
+        delete_layout = QHBoxLayout()
+        delete_layout.addWidget(self.permanent_delete)
+        delete_layout.addStretch(1)
+        self.delete_button = QPushButton("Delete selected")
+        self.delete_button.setObjectName("deleteButton")
+        self.delete_button.setIcon(
+            QApplication.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon)
+        )
+        self.delete_button.setEnabled(False)
+        self.delete_button.clicked.connect(self.delete_selected)
+        delete_layout.addWidget(self.delete_button)
+        layout.addLayout(delete_layout)
+
+        self._create_view_menu()
+        self._restore_settings()
+        self._restoring_settings = False
+        self._connect_setting_widgets()
+
+    def _create_view_menu(self):
+        view_menu = self.menuBar().addMenu("&View")
+        display_menu = view_menu.addMenu("Display mode")
+        self._show_files_action = QAction("Show files in tree", self)
+        self._show_files_action.setCheckable(True)
+        self._show_files_action.toggled.connect(self._handle_files_toggle)
+        view_menu.addAction(self._show_files_action)
+        view_menu.addSeparator()
+        self._display_action_group = QActionGroup(self)
+        self._display_action_group.setExclusive(True)
+
+        for mode, label in (("light", "Light"), ("dark", "Dark")):
+            self._add_display_action(display_menu, mode, label)
+
+        styles = sorted(QStyleFactory.keys(), key=str.casefold)[:20]
+        if styles:
+            display_menu.addSeparator()
+            for style in styles:
+                self._add_display_action(
+                    display_menu, f"style:{style}", f"Qt style: {style}"
+                )
+
+    def _add_display_action(self, menu, mode, label):
+        action = QAction(label, self)
+        action.setCheckable(True)
+        action.setData(mode)
+        action.triggered.connect(
+            lambda checked=False, selected=mode: self.set_display_mode(selected)
+        )
+        self._display_action_group.addAction(action)
+        menu.addAction(action)
+        self._display_actions[mode] = action
+
+    def set_display_mode(self, mode):
+        available_styles = {
+            style.casefold(): style for style in QStyleFactory.keys()
+        }
+        if mode not in ("light", "dark") and not (
+            mode.startswith("style:")
+            and mode.partition(":")[2].casefold() in available_styles
+        ):
+            mode = "light"
+
+        application = QApplication.instance()
+        if mode.startswith("style:"):
+            style_name = available_styles[mode.partition(":")[2].casefold()]
+            application.setStyle(style_name)
+            application.setPalette(application.style().standardPalette())
+        else:
+            fusion_style = available_styles.get("fusion")
+            if fusion_style:
+                application.setStyle(fusion_style)
+            palette = application.style().standardPalette()
+            if mode == "dark":
+                palette = self._dark_palette()
+            application.setPalette(palette)
+
+        self._display_mode = mode
+        self.setPalette(application.palette())
+        self.centralWidget().setPalette(application.palette())
+        self.menuBar().setPalette(application.palette())
+        if mode in self._display_actions:
+            self._display_actions[mode].setChecked(True)
+        self._apply_visual_polish()
+        self.save_settings()
+
+    def _apply_visual_polish(self):
+        if self._display_mode == "dark":
+            window = "#1b2028"
+            surface = "#222a35"
+            base = "#171c23"
+            text = "#f4f6f9"
+            muted = "#b8c2cf"
+            border = "#46515f"
+            header = "#2c3542"
+            accent = "#367fd1"
+            accent_text = "#ffffff"
+            button = "#303a47"
+        else:
+            window = "#f3f5f8"
+            surface = "#ffffff"
+            base = "#ffffff"
+            text = "#1b2735"
+            muted = "#536273"
+            border = "#c8d1dc"
+            header = "#e8edf3"
+            accent = "#1769d2"
+            accent_text = "#ffffff"
+            button = "#e8edf3"
+
+        self.setStyleSheet(
+            f"""
+            QWidget#mainSurface {{
+                background: {window};
+                color: {text};
+            }}
+            QWidget#mainSurface QWidget {{
+                color: {text};
+            }}
+            QMenuBar, QMenu {{
+                background: {surface};
+                color: {text};
+            }}
+            QMenuBar::item {{
+                padding: 6px 10px;
+                background: transparent;
+            }}
+            QMenuBar::item:selected, QMenu::item:selected {{
+                background: {header};
+                color: {text};
+            }}
+            QMenu::item {{
+                padding: 6px 24px 6px 10px;
+            }}
+            QLabel#pageTitle {{
+                font-size: 21px;
+                font-weight: 700;
+            }}
+            QLabel[muted="true"] {{
+                color: {muted};
+            }}
+            QGroupBox {{
+                background: {surface};
+                color: {text};
+                border: 1px solid {border};
+                border-radius: 8px;
+                margin-top: 12px;
+                padding: 12px 10px 8px;
+                font-weight: 600;
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 5px;
+            }}
+            QFrame#profileCard {{
+                background: {base};
+                border: 1px solid {border};
+                border-radius: 7px;
+            }}
+            QLineEdit, QTreeWidget {{
+                background: {base};
+                color: {text};
+                border: 1px solid {border};
+                border-radius: 6px;
+                padding: 6px;
+            }}
+            QHeaderView::section {{
+                background: {header};
+                color: {text};
+                border: none;
+                border-bottom: 1px solid {border};
+                padding: 8px 7px;
+                font-weight: 600;
+            }}
+            QTreeWidget::item {{
+                padding: 3px 4px;
+            }}
+            QTreeWidget::item:selected {{
+                background: {accent};
+                color: {accent_text};
+            }}
+            QRadioButton::indicator {{
+                width: 15px;
+                height: 15px;
+                border: 1px solid {border};
+                border-radius: 8px;
+                background: {base};
+            }}
+            QRadioButton::indicator:checked {{
+                background: {accent};
+                border-color: {accent};
+            }}
+            QCheckBox::indicator {{
+                width: 15px;
+                height: 15px;
+                border: 1px solid {border};
+                border-radius: 3px;
+                background: {base};
+            }}
+            QCheckBox::indicator:checked {{
+                background: {accent};
+                border-color: {accent};
+            }}
+            QPushButton {{
+                background: {button};
+                color: {text};
+                border: 1px solid {border};
+                border-radius: 6px;
+                padding: 8px 13px;
+            }}
+            QPushButton:hover {{
+                border-color: {accent};
+            }}
+            QPushButton#scanButton {{
+                background: {accent};
+                color: {accent_text};
+                border: none;
+                font-weight: 600;
+                padding: 9px 16px;
+            }}
+            QPushButton#deleteButton {{
+                background: #b42318;
+                color: #ffffff;
+                border: none;
+                font-weight: 600;
+            }}
+            QPushButton:disabled {{
+                color: {muted};
+            }}
+            """
+        )
+
+    @staticmethod
+    def _dark_palette():
+        palette = QPalette()
+        shared_colors = {
+            QPalette.ColorRole.Window: "#1b2028",
+            QPalette.ColorRole.Base: "#171c23",
+            QPalette.ColorRole.AlternateBase: "#222a35",
+            QPalette.ColorRole.ToolTipBase: "#222a35",
+            QPalette.ColorRole.ToolTipText: "#f4f6f9",
+            QPalette.ColorRole.BrightText: "#ff7777",
+            QPalette.ColorRole.Link: "#7bb5ff",
+            QPalette.ColorRole.Highlight: "#367fd1",
+            QPalette.ColorRole.HighlightedText: "#ffffff",
+        }
+        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+            for role, color in shared_colors.items():
+                palette.setColor(group, role, QColor(color))
+            for role in (
+                QPalette.ColorRole.WindowText,
+                QPalette.ColorRole.Text,
+                QPalette.ColorRole.ButtonText,
+            ):
+                palette.setColor(group, role, QColor("#f4f6f9"))
+            palette.setColor(
+                group, QPalette.ColorRole.Button, QColor("#303a47")
+            )
+
+        for role, color in shared_colors.items():
+            palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(color))
+        for role in (
+            QPalette.ColorRole.WindowText,
+            QPalette.ColorRole.Text,
+            QPalette.ColorRole.ButtonText,
+        ):
+            palette.setColor(
+                QPalette.ColorGroup.Disabled, role, QColor("#8994a2")
+            )
+        palette.setColor(
+            QPalette.ColorGroup.Disabled,
+            QPalette.ColorRole.Button,
+            QColor("#2c3542"),
+        )
+        return palette
+
+    def _setting_widgets(self):
+        supported_types = (
+            QLineEdit,
+            QCheckBox,
+            QRadioButton,
+            QComboBox,
+            QSpinBox,
+            QDoubleSpinBox,
+            QSlider,
+        )
+        return [
+            widget
+            for widget in self.findChildren(QWidget)
+            if widget.objectName() and isinstance(widget, supported_types)
+        ]
+
+    def _connect_setting_widgets(self):
+        for widget in self._setting_widgets():
+            if isinstance(widget, QLineEdit):
+                widget.editingFinished.connect(self.save_settings)
+            elif isinstance(widget, (QCheckBox, QRadioButton)):
+                widget.toggled.connect(self.save_settings)
+            elif isinstance(widget, QComboBox):
+                widget.currentIndexChanged.connect(self.save_settings)
+            else:
+                widget.valueChanged.connect(self.save_settings)
+
+    def _restore_settings(self):
+        show_files = self.settings.value(f"{self.SETTINGS_PREFIX}/showFiles", False)
+        self._show_files_action.setChecked(show_files in (True, 1, "true", "1"))
+
+        for widget in self._setting_widgets():
+            value = self.settings.value(
+                f"{self.SETTINGS_PREFIX}/widgets/{widget.objectName()}"
+            )
+            if value is None:
+                continue
+            if isinstance(widget, QLineEdit):
+                widget.setText(str(value))
+            elif isinstance(widget, (QCheckBox, QRadioButton)):
+                widget.setChecked(value in (True, 1, "true", "1"))
+            elif isinstance(widget, QComboBox):
+                widget.setCurrentIndex(int(value))
+            else:
+                widget.setValue(value)
+
+        geometry = self.settings.value(f"{self.SETTINGS_PREFIX}/geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        header_state = self.settings.value(
+            f"{self.SETTINGS_PREFIX}/tableHeader"
+        )
+        if header_state is not None:
+            self.tree.header().restoreState(header_state)
+
+        self.set_display_mode(
+            str(self.settings.value(f"{self.SETTINGS_PREFIX}/displayMode", "light"))
+        )
+
+    def save_settings(self, *_):
+        if self._restoring_settings:
+            return
+
+        for widget in self._setting_widgets():
+            if isinstance(widget, QLineEdit):
+                value = widget.text()
+            elif isinstance(widget, (QCheckBox, QRadioButton)):
+                value = widget.isChecked()
+            elif isinstance(widget, QComboBox):
+                value = widget.currentIndex()
+            else:
+                value = widget.value()
+            self.settings.setValue(
+                f"{self.SETTINGS_PREFIX}/widgets/{widget.objectName()}", value
+            )
+
+        self.settings.setValue(f"{self.SETTINGS_PREFIX}/displayMode", self._display_mode)
+        self.settings.setValue(
+            f"{self.SETTINGS_PREFIX}/showFiles",
+            self._show_files_action.isChecked(),
+        )
+        self.settings.setValue(
+            f"{self.SETTINGS_PREFIX}/tableHeader", self.tree.header().saveState()
+        )
+        self.settings.sync()
+
+    def closeEvent(self, event):
+        self.settings.setValue(f"{self.SETTINGS_PREFIX}/geometry", self.saveGeometry())
+        self.save_settings()
+        super().closeEvent(event)
+
     def browse(self):
-      d=QFileDialog.getExistingDirectory(self,'Project');
-      self.path.setText(d) if d else None
+        directory = QFileDialog.getExistingDirectory(self, "Project")
+        if directory:
+            self.path.setText(directory)
+
+    def selected_profile(self):
+        if self.cons.isChecked():
+            return "conservative"
+        if self.agg.isChecked():
+            return "aggressive"
+        return "standard"
+
     def run_scan(self):
-      self.tree.clear();
-      profile='standard'
-      if self.cons.isChecked(): profile='conservative'
-      if self.agg.isChecked(): profile='aggressive'
-      for c in Scanner().scan(self.path.text(),profile):
-        item=QTreeWidgetItem([c.path.name,f'{c.size_bytes/1024/1024:.1f}'])
-        item.setData(0,32,str(c.path)); self.tree.addTopLevelItem(item)
-    def ctx(self,pos):
-      i=self.tree.itemAt(pos)
-      if not i:return
-      m=QMenu(); a=m.addAction('Open in Explorer')
-      if m.exec(self.tree.mapToGlobal(pos))==a: reveal(i.data(0,32))
+        self.tree.clear()
+        self._candidate_items.clear()
+        self._last_candidates = []
+        self.delete_button.setEnabled(False)
+        self._set_scan_busy(True)
+        self.status.setText("Scanning project and checking for source folders...")
+
+        self.current_profile = self.selected_profile()
+        self.worker = ScanWorker(self.path.text(), self.current_profile, self)
+        self.worker.result_ready.connect(self.populate_candidates)
+        self.worker.failed.connect(self.scan_failed)
+        self.worker.finished.connect(self.scan_finished)
+        self.worker.start()
+
+    def populate_candidates(self, candidates):
+        self._last_candidates = list(candidates)
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        self._candidate_items = []
+        if candidates:
+            project = Path(self.path.text()).expanduser().resolve()
+            root_item = QTreeWidgetItem(["", project.name, ""])
+            root_item.setIcon(1, self._folder_icon)
+            root_item.setData(0, Qt.ItemDataRole.UserRole, str(project))
+            root_item.setToolTip(1, str(project))
+            self.tree.addTopLevelItem(root_item)
+            directory_items = {project: root_item}
+
+            try:
+                for candidate in candidates:
+                    candidate_path = Path(candidate.path).resolve()
+                    relative_path = candidate_path.relative_to(project)
+                    parent_item = root_item
+                    current_path = project
+                    for part in relative_path.parts:
+                        current_path = current_path / part
+                        item = directory_items.get(current_path)
+                        if item is None:
+                            item = self._add_directory_item(
+                                parent_item, current_path
+                            )
+                            directory_items[current_path] = item
+                        parent_item = item
+
+                    parent_item.setText(
+                        2, f"{candidate.size_bytes / 1024 / 1024:.0f}"
+                    )
+                    parent_item.setData(
+                        0, Qt.ItemDataRole.UserRole, str(candidate_path)
+                    )
+                    parent_item.setData(
+                        0, Qt.ItemDataRole.UserRole + 1, True
+                    )
+                    parent_item.setFlags(
+                        parent_item.flags() | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    parent_item.setCheckState(0, Qt.CheckState.Checked)
+                    parent_item.setData(2, Qt.ItemDataRole.UserRole, candidate.size_bytes)
+                    self._candidate_items.append(parent_item)
+                    parent_item.setToolTip(1, str(candidate_path))
+                    self._add_directory_contents(parent_item, candidate_path)
+            except (OSError, ValueError) as error:
+                self.tree.clear()
+                self._candidate_items.clear()
+                self.delete_button.setEnabled(False)
+                self.status.setText("Could not display scan results.")
+                QMessageBox.critical(self, "Could not display candidates", str(error))
+                self.tree.blockSignals(False)
+                return
+
+            root_item.setExpanded(True)
+
+        total_item = QTreeWidgetItem(["", "Selected total", "0"])
+        total_item.setFlags(total_item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+        total_item.setTextAlignment(
+            2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.tree.addTopLevelItem(total_item)
+        self.tree.blockSignals(False)
+        self.update_selected_total()
+        self.tree.expandAll()
+
+        if candidates:
+            self.status.setText(
+                f"Found {len(candidates)} candidates. Uncheck any folders to keep."
+            )
+            self.delete_button.setEnabled(True)
+        else:
+            self.status.setText("No matching WBPP output folders were found.")
+
+    def _add_directory_item(self, parent, path):
+        item = QTreeWidgetItem(["", path.name, ""])
+        item.setIcon(1, self._folder_icon)
+        item.setData(0, Qt.ItemDataRole.UserRole, str(path))
+        item.setData(0, Qt.ItemDataRole.UserRole + 2, False)
+        item.setToolTip(1, str(path))
+        item.setTextAlignment(
+            2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        parent.addChild(item)
+        return item
+
+    def _add_directory_contents(self, parent, directory):
+        children = sorted(
+            directory.iterdir(),
+            key=lambda path: (not path.is_dir(), path.name.casefold()),
+        )
+        for path in children:
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                item = self._add_directory_item(parent, path)
+                self._add_directory_contents(item, path)
+                continue
+            if not self._show_files_action.isChecked() or not path.is_file():
+                continue
+
+            item = QTreeWidgetItem(
+                [
+                    "",
+                    path.name,
+                    f"{path.stat().st_size / 1024 / 1024:.0f}",
+                ]
+            )
+            item.setData(0, Qt.ItemDataRole.UserRole, str(path))
+            item.setData(0, Qt.ItemDataRole.UserRole + 2, True)
+            item.setToolTip(1, str(path))
+            item.setTextAlignment(
+                2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            extension = path.suffix.casefold()
+            if extension not in self._file_icons:
+                self._file_icons[extension] = self._icon_provider.icon(
+                    QFileInfo(str(path))
+                )
+            item.setIcon(1, self._file_icons[extension])
+            parent.addChild(item)
+
+    def update_selected_total(self, *_):
+        if not self._candidate_items:
+            if self.tree.topLevelItemCount():
+                total_item = self.tree.topLevelItem(self.tree.topLevelItemCount() - 1)
+                total_item.setText(2, "0")
+            return
+
+        total_bytes = 0
+        for item in self._candidate_items:
+            if item.checkState(0) == Qt.CheckState.Checked:
+                total_bytes += item.data(2, Qt.ItemDataRole.UserRole)
+
+        total_item = self.tree.topLevelItem(self.tree.topLevelItemCount() - 1)
+        total_item.setText(2, f"{total_bytes / 1024 / 1024:.0f}")
+
+    def scan_failed(self, message):
+        self._set_scan_busy(False)
+        self.status.setText("Scan failed.")
+        QMessageBox.critical(self, "Scan failed", message)
+
+    def scan_finished(self):
+        self._set_scan_busy(False)
+
+    def _set_scan_busy(self, busy):
+        if busy and not self._scan_cursor_active:
+            QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        elif not busy and self._scan_cursor_active:
+            QApplication.restoreOverrideCursor()
+        self._scan_cursor_active = busy
+        self.scan_button.setEnabled(not busy)
+
+    def _handle_files_toggle(self, checked):
+        if self._restoring_settings:
+            return
+        self.save_settings()
+        if self._last_candidates:
+            self.populate_candidates(self._last_candidates)
+
+    def delete_selected(self):
+        candidates = []
+        for item in self._candidate_items:
+            if item.checkState(0) != Qt.CheckState.Checked:
+                continue
+            candidates.append(
+                Candidate(
+                    Path(item.data(0, Qt.ItemDataRole.UserRole)),
+                    item.data(2, Qt.ItemDataRole.UserRole),
+                    item.text(1),
+                )
+            )
+
+        if not candidates:
+            QMessageBox.information(
+                self, "Nothing selected", "Check at least one candidate folder."
+            )
+            return
+
+        mode = (
+            "permanently delete"
+            if self.permanent_delete.isChecked()
+            else "move to the Recycle Bin"
+        )
+        paths = "\n".join(str(candidate.path) for candidate in candidates)
+        confirmation = QMessageBox.warning(
+            self,
+            "Confirm purge",
+            f"This will {mode} {len(candidates)} folder(s):\n\n{paths}\n\n"
+            "The tool will recheck that source images are still present. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmation != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            removed = purge_candidates(
+                self.path.text(),
+                candidates,
+                self.current_profile or self.selected_profile(),
+                permanently=self.permanent_delete.isChecked(),
+            )
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Purge failed", str(error))
+            self.run_scan()
+            return
+
+        QMessageBox.information(
+            self, "Purge complete", f"Removed {len(removed)} selected folder(s)."
+        )
+        self.run_scan()
+
+    def ctx(self, position):
+        item = self.tree.itemAt(position)
+        if item is None or item.data(0, Qt.ItemDataRole.UserRole) is None:
+            return
+
+        path = item.data(0, Qt.ItemDataRole.UserRole)
+        global_position = self.tree.mapToGlobal(position)
+        try:
+            if show_native_context_menu(
+                path,
+                int(self.winId()),
+                global_position.x(),
+                global_position.y(),
+            ):
+                return
+        except OSError as error:
+            QMessageBox.critical(self, "File options unavailable", str(error))
+            return
+
+        menu = QMenu(self)
+        open_action = menu.addAction("Open with default application")
+        reveal_action = menu.addAction("Show in file manager")
+        action = menu.exec(global_position)
+        try:
+            if action == open_action:
+                open_path(path)
+            elif action == reveal_action:
+                reveal(path)
+        except OSError as error:
+            QMessageBox.critical(self, "Could not open path", str(error))
+
+    def handle_item_double_click(self, item, _column):
+        path = item.data(0, Qt.ItemDataRole.UserRole)
+        if path is None:
+            return
+        if item.data(0, Qt.ItemDataRole.UserRole + 2):
+            try:
+                open_path(path)
+            except OSError as error:
+                QMessageBox.critical(self, "Could not open file", str(error))
+        elif item.childCount():
+            item.setExpanded(not item.isExpanded())
+
 
 def run():
- app=QApplication(sys.argv); w=MainWindow(); w.show(); sys.exit(app.exec())
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
