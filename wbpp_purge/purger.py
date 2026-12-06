@@ -4,7 +4,11 @@ from pathlib import Path
 from send2trash import send2trash
 
 from wbpp_purge.scanner.classifier import PROFILES
-from wbpp_purge.scanner.wbpp_scanner import find_source_directories, validate_root
+from wbpp_purge.scanner.wbpp_scanner import (
+    find_source_directories,
+    parse_light_search_terms,
+    validate_root,
+)
 
 
 def _validate_candidate(project, candidate, allowed_categories):
@@ -38,17 +42,33 @@ def _validate_candidate(project, candidate, allowed_categories):
     return resolved
 
 
-def purge_candidates(root, candidates, profile="standard", permanently=True):
+def purge_candidates(
+    root,
+    candidates,
+    profile="standard",
+    permanently=True,
+    require_lights=True,
+    light_search_terms="Lights",
+):
     project = validate_root(root)
     profile_key = profile.casefold()
     if profile_key not in PROFILES:
         raise ValueError(f"Unknown scan profile: {profile}")
 
-    lights, calibration = find_source_directories(project)
-    if not lights:
+    search_terms = parse_light_search_terms(light_search_terms)
+    if require_lights and not search_terms:
         raise ValueError(
-            "Supported Lights images are no longer available; refusing to purge "
-            "project data."
+            "Enter at least one Lights search string, separated by commas, "
+            "spaces, or semicolons."
+        )
+
+    lights, calibration = find_source_directories(
+        project, light_search_terms or "Lights"
+    )
+    if require_lights and not lights:
+        raise ValueError(
+            "Lights images are no longer available in a folder matching one of "
+            "the configured search strings; refusing to purge project data."
         )
 
     allowed_categories = PROFILES[profile_key]

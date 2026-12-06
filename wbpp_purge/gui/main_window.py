@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QStyleFactory,
     QSlider,
     QSpinBox,
+    QStatusBar,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -39,6 +40,7 @@ from wbpp_purge.utils.explorer import (
     reveal,
     show_native_context_menu,
 )
+from wbpp_purge.scanner.wbpp_scanner import parse_light_search_terms
 from wbpp_purge.workers.scan_worker import ScanWorker
 
 
@@ -67,6 +69,9 @@ class MainWindow(QMainWindow):
         self._display_mode = "light"
         self._display_actions = {}
         self._candidate_items = []
+        self._selected_size_label = QLabel("Selected Space: 0 MB")
+        self._total_size_label = QLabel("Total: 0 MB")
+        self._selection_percent_label = QLabel("Selected Space/Total: 0%")
         self._file_icons = {}
         self._icon_provider = QFileIconProvider()
         self._folder_icon = self._icon_provider.icon(
@@ -112,6 +117,30 @@ class MainWindow(QMainWindow):
         project_layout.addWidget(self.path, 1)
         project_layout.addWidget(browse_button)
         layout.addWidget(project_group)
+
+        self.require_lights = QCheckBox(
+            "Require Lights source images (safety check)"
+        )
+        self.require_lights.setObjectName("requireLightsSource")
+        self.require_lights.setChecked(True)
+        self.require_lights.setToolTip(
+            "When enabled, scanning and purging require at least one supported "
+            "image file in a folder whose name contains one of the search terms. "
+            "Separate multiple terms with commas, spaces, or semicolons. This is a safety "
+            "check only and does not guarantee that all data needed to "
+            "regenerate outputs is available."
+        )
+        self.lights_search_terms = QLineEdit("Lights")
+        self.lights_search_terms.setObjectName("lightsSearchTerms")
+        self.lights_search_terms.setPlaceholderText(
+            "Lights, Light, or other folder-name terms"
+        )
+        self.lights_search_terms.setToolTip(self.require_lights.toolTip())
+        self.require_lights.toggled.connect(self.lights_search_terms.setEnabled)
+        lights_check_layout = QHBoxLayout()
+        lights_check_layout.addWidget(self.require_lights)
+        lights_check_layout.addWidget(self.lights_search_terms, 1)
+        layout.addLayout(lights_check_layout)
 
         profile_group = QGroupBox("Purge profile")
         profile_layout = QHBoxLayout(profile_group)
@@ -199,6 +228,12 @@ class MainWindow(QMainWindow):
         self.delete_button.clicked.connect(self.delete_selected)
         delete_layout.addWidget(self.delete_button)
         layout.addLayout(delete_layout)
+
+        status_bar = QStatusBar()
+        self.setStatusBar(status_bar)
+        status_bar.addWidget(self._selected_size_label)
+        status_bar.addPermanentWidget(self._total_size_label)
+        status_bar.addPermanentWidget(self._selection_percent_label)
 
         self._create_view_menu()
         self._restore_settings()
@@ -490,7 +525,7 @@ class MainWindow(QMainWindow):
                 widget.valueChanged.connect(self.save_settings)
 
     def _restore_settings(self):
-        show_files = self.settings.value(f"{self.SETTINGS_PREFIX}/showFiles", False)
+        show_files = self.settings.value(f"{self.SETTINGS_PREFIX}/showFilesV2", True)
         self._show_files_action.setChecked(show_files in (True, 1, "true", "1"))
 
         for widget in self._setting_widgets():
@@ -540,7 +575,7 @@ class MainWindow(QMainWindow):
 
         self.settings.setValue(f"{self.SETTINGS_PREFIX}/displayMode", self._display_mode)
         self.settings.setValue(
-            f"{self.SETTINGS_PREFIX}/showFiles",
+            f"{self.SETTINGS_PREFIX}/showFilesV2",
             self._show_files_action.isChecked(),
         )
         self.settings.setValue(
@@ -566,15 +601,25 @@ class MainWindow(QMainWindow):
         return "standard"
 
     def run_scan(self):
+        if not self._validate_lights_search_terms():
+            return
+
         self.tree.clear()
         self._candidate_items.clear()
         self._last_candidates = []
+        self.update_selected_total()
         self.delete_button.setEnabled(False)
         self._set_scan_busy(True)
-        self.status.setText("Scanning project and checking for source folders...")
+        self.status.setText("Scanning project...")
 
         self.current_profile = self.selected_profile()
-        self.worker = ScanWorker(self.path.text(), self.current_profile, self)
+        self.worker = ScanWorker(
+            self.path.text(),
+            self.current_profile,
+            parent=self,
+            require_lights=self.require_lights.isChecked(),
+            light_search_terms=self.lights_search_terms.text(),
+        )
         self.worker.result_ready.connect(self.populate_candidates)
         self.worker.failed.connect(self.scan_failed)
         self.worker.finished.connect(self.scan_finished)
@@ -638,12 +683,6 @@ class MainWindow(QMainWindow):
 
             root_item.setExpanded(True)
 
-        total_item = QTreeWidgetItem(["", "Selected total", "0"])
-        total_item.setFlags(total_item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
-        total_item.setTextAlignment(
-            2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.tree.addTopLevelItem(total_item)
         self.tree.blockSignals(False)
         self.update_selected_total()
         self.tree.expandAll()
@@ -705,19 +744,24 @@ class MainWindow(QMainWindow):
             parent.addChild(item)
 
     def update_selected_total(self, *_):
-        if not self._candidate_items:
-            if self.tree.topLevelItemCount():
-                total_item = self.tree.topLevelItem(self.tree.topLevelItemCount() - 1)
-                total_item.setText(2, "0")
-            return
-
         total_bytes = 0
+        selected_bytes = 0
         for item in self._candidate_items:
+            size_bytes = item.data(2, Qt.ItemDataRole.UserRole) or 0
+            total_bytes += size_bytes
             if item.checkState(0) == Qt.CheckState.Checked:
-                total_bytes += item.data(2, Qt.ItemDataRole.UserRole)
+                selected_bytes += size_bytes
 
-        total_item = self.tree.topLevelItem(self.tree.topLevelItemCount() - 1)
-        total_item.setText(2, f"{total_bytes / 1024 / 1024:.0f}")
+        selected_mb = selected_bytes / 1_000_000
+        total_mb = total_bytes / 1_000_000
+        percentage = selected_bytes / total_bytes * 100 if total_bytes else 0
+        self._selected_size_label.setText(
+            f"Selected Space: {selected_mb:,.2f} MB"
+        )
+        self._total_size_label.setText(f"Total: {total_mb:,.2f} MB")
+        self._selection_percent_label.setText(
+            f"Selected Space/Total: {percentage:.1f}%"
+        )
 
     def scan_failed(self, message):
         self._set_scan_busy(False)
@@ -742,7 +786,25 @@ class MainWindow(QMainWindow):
         if self._last_candidates:
             self.populate_candidates(self._last_candidates)
 
+    def _validate_lights_search_terms(self):
+        if not self.require_lights.isChecked():
+            return True
+        if parse_light_search_terms(self.lights_search_terms.text()):
+            return True
+
+        message = (
+            "Enter at least one Lights search string. Separate multiple strings "
+            "with commas, spaces, or semicolons."
+        )
+        self.status.setText("Lights check requires at least one search string.")
+        QMessageBox.warning(self, "Lights search string required", message)
+        self.lights_search_terms.setFocus()
+        return False
+
     def delete_selected(self):
+        if not self._validate_lights_search_terms():
+            return
+
         candidates = []
         for item in self._candidate_items:
             if item.checkState(0) != Qt.CheckState.Checked:
@@ -784,6 +846,8 @@ class MainWindow(QMainWindow):
                 candidates,
                 self.current_profile or self.selected_profile(),
                 permanently=self.permanent_delete.isChecked(),
+                require_lights=self.require_lights.isChecked(),
+                light_search_terms=self.lights_search_terms.text(),
             )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "Purge failed", str(error))

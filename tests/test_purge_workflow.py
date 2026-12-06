@@ -4,7 +4,7 @@ import pytest
 
 from wbpp_purge.models.candidate import Candidate
 from wbpp_purge.purger import purge_candidates
-from wbpp_purge.scanner.wbpp_scanner import Scanner
+from wbpp_purge.scanner.wbpp_scanner import Scanner, parse_light_search_terms
 
 
 def make_project(root):
@@ -52,6 +52,46 @@ def test_scan_requires_lights_images(tmp_path):
 
     with pytest.raises(ValueError, match="supported image files"):
         Scanner().scan(tmp_path)
+
+
+def test_scan_can_skip_lights_safety_check(tmp_path):
+    (tmp_path / "registered").mkdir()
+    (tmp_path / "registered" / "output.xisf").write_bytes(b"output")
+
+    candidates = Scanner().scan(tmp_path, require_lights=False)
+
+    assert [candidate.category for candidate in candidates] == ["registered"]
+
+
+def test_lights_search_terms_are_split_and_deduplicated():
+    assert parse_light_search_terms(" Lights,light; RAW\tFrames ") == (
+        "Lights",
+        "light",
+        "RAW",
+        "Frames",
+    )
+
+
+def test_scan_accepts_custom_lights_folder_search_terms(tmp_path):
+    source = tmp_path / "NIGHT_1" / "OriginalLights_2026"
+    source.mkdir(parents=True)
+    (source / "light.fit").write_bytes(b"light")
+    output = tmp_path / "wbpp" / "registered"
+    output.mkdir(parents=True)
+    (output / "registered.xisf").write_bytes(b"output")
+
+    candidates = Scanner().scan(
+        tmp_path,
+        require_lights=True,
+        light_search_terms="original; RAW",
+    )
+
+    assert [candidate.category for candidate in candidates] == ["registered"]
+
+
+def test_scan_rejects_empty_lights_search_terms_when_check_is_enabled(tmp_path):
+    with pytest.raises(ValueError, match="Enter at least one Lights search string"):
+        Scanner().scan(tmp_path, light_search_terms=" , ; ")
 
 
 def test_scan_accepts_lights_without_calibration_folders(tmp_path):
@@ -140,6 +180,40 @@ def test_purge_allows_lights_without_calibration_folders(tmp_path):
     assert removed == [output]
     assert not output.exists()
     assert (tmp_path / "Lights" / "light.fit").is_file()
+
+
+def test_purge_can_skip_lights_safety_check(tmp_path):
+    output = tmp_path / "registered"
+    output.mkdir()
+    candidate = Candidate(output, 0, "registered")
+
+    removed = purge_candidates(
+        tmp_path,
+        [candidate],
+        "standard",
+        permanently=True,
+        require_lights=False,
+    )
+
+    assert removed == [output]
+    assert not output.exists()
+
+
+def test_purge_rejects_empty_lights_search_terms_when_check_is_enabled(tmp_path):
+    output = tmp_path / "registered"
+    output.mkdir()
+    candidate = Candidate(output, 0, "registered")
+
+    with pytest.raises(ValueError, match="Enter at least one Lights search string"):
+        purge_candidates(
+            tmp_path,
+            [candidate],
+            permanently=True,
+            require_lights=True,
+            light_search_terms=" ;, ",
+        )
+
+    assert output.is_dir()
 
 
 def test_non_permanent_purge_uses_recycle_bin(tmp_path, monkeypatch):

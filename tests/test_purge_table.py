@@ -22,9 +22,7 @@ def create_window(tmp_path):
     return window
 
 
-def test_table_defaults_candidates_checked_and_shows_rounded_right_aligned_total(
-    tmp_path,
-):
+def test_table_defaults_candidates_checked_and_status_shows_selected_and_total(tmp_path):
     window = create_window(tmp_path)
     registered = tmp_path / "registered"
     weights = tmp_path / "weights"
@@ -37,15 +35,15 @@ def test_table_defaults_candidates_checked_and_shows_rounded_right_aligned_total
 
     window.populate_candidates(candidates)
 
-    assert window.tree.topLevelItemCount() == 2
+    assert window.tree.topLevelItemCount() == 1
     first, second = window._candidate_items
-    total = window.tree.topLevelItem(1)
     assert first.checkState(0) == Qt.CheckState.Checked
     assert second.checkState(0) == Qt.CheckState.Checked
     assert first.text(2) == "2"
     assert first.textAlignment(2) & Qt.AlignmentFlag.AlignRight
-    assert total.text(1) == "Selected total"
-    assert total.text(2) == "2"
+    assert window._selected_size_label.text() == "Selected Space: 2.10 MB"
+    assert window._total_size_label.text() == "Total: 2.10 MB"
+    assert window._selection_percent_label.text() == "Selected Space/Total: 100.0%"
     window.close()
 
 
@@ -62,11 +60,12 @@ def test_selected_total_updates_when_candidate_is_unchecked(tmp_path):
         ]
     )
     first = window._candidate_items[0]
-    total = window.tree.topLevelItem(1)
 
     first.setCheckState(0, Qt.CheckState.Unchecked)
 
-    assert total.text(2) == "2"
+    assert window._selected_size_label.text() == "Selected Space: 2.10 MB"
+    assert window._total_size_label.text() == "Total: 3.15 MB"
+    assert window._selection_percent_label.text() == "Selected Space/Total: 66.7%"
     window.close()
 
 
@@ -75,8 +74,10 @@ def test_empty_result_still_has_zero_selected_total(tmp_path):
 
     window.populate_candidates([])
 
-    assert window.tree.topLevelItemCount() == 1
-    assert window.tree.topLevelItem(0).text(2) == "0"
+    assert window.tree.topLevelItemCount() == 0
+    assert window._selected_size_label.text() == "Selected Space: 0.00 MB"
+    assert window._total_size_label.text() == "Total: 0.00 MB"
+    assert window._selection_percent_label.text() == "Selected Space/Total: 0.0%"
     window.close()
 
 
@@ -88,7 +89,6 @@ def test_candidate_display_follows_directory_tree_and_shows_file_icons(tmp_path)
     frame = nested / "frame.xisf"
     frame.write_bytes(b"frame")
     window = create_window(tmp_path)
-    window._show_files_action.setChecked(True)
 
     window.populate_candidates([Candidate(candidate_path, 5, "registered")])
 
@@ -113,7 +113,7 @@ def test_candidate_display_follows_directory_tree_and_shows_file_icons(tmp_path)
     window.close()
 
 
-def test_directory_tree_hides_files_by_default(tmp_path):
+def test_directory_tree_shows_files_by_default(tmp_path):
     candidate_path = tmp_path / "registered"
     nested = candidate_path / "night_1"
     nested.mkdir(parents=True)
@@ -125,8 +125,9 @@ def test_directory_tree_hides_files_by_default(tmp_path):
     candidate_item = window._candidate_items[0]
     nested_item = candidate_item.child(0)
     assert nested_item.text(1) == "night_1"
-    assert nested_item.childCount() == 0
-    assert not window._show_files_action.isChecked()
+    assert nested_item.childCount() == 1
+    assert nested_item.child(0).text(1) == "frame.xisf"
+    assert window._show_files_action.isChecked()
     assert window.tree.treePosition() == 1
     window.close()
 
@@ -137,7 +138,6 @@ def test_double_click_opens_file_with_default_application(tmp_path, monkeypatch)
     frame = candidate_path / "frame.xisf"
     frame.write_bytes(b"frame")
     window = create_window(tmp_path)
-    window._show_files_action.setChecked(True)
     window.populate_candidates([Candidate(candidate_path, 5, "registered")])
     opened = []
     monkeypatch.setattr(
@@ -158,7 +158,6 @@ def test_context_click_delegates_path_and_screen_position(tmp_path, monkeypatch)
     frame = candidate_path / "frame.xisf"
     frame.write_bytes(b"frame")
     window = create_window(tmp_path)
-    window._show_files_action.setChecked(True)
     window.populate_candidates([Candidate(candidate_path, 5, "registered")])
     file_item = window._candidate_items[0].child(0)
     window.show()
@@ -204,7 +203,9 @@ def test_gui_settings_and_display_mode_are_restored_between_windows(tmp_path):
     first.path.setText("D:/Astro/project")
     first.cons.setChecked(True)
     first.permanent_delete.setChecked(False)
-    first._show_files_action.setChecked(True)
+    first._show_files_action.setChecked(False)
+    first.require_lights.setChecked(False)
+    first.lights_search_terms.setText("Lights; RAW, Original")
     first.set_display_mode("dark")
     first.resize(1230, 760)
     first.close()
@@ -214,7 +215,10 @@ def test_gui_settings_and_display_mode_are_restored_between_windows(tmp_path):
     assert second.path.text() == "D:/Astro/project"
     assert second.cons.isChecked()
     assert not second.permanent_delete.isChecked()
-    assert second._show_files_action.isChecked()
+    assert not second._show_files_action.isChecked()
+    assert not second.require_lights.isChecked()
+    assert second.lights_search_terms.text() == "Lights; RAW, Original"
+    assert not second.lights_search_terms.isEnabled()
     assert second._display_mode == "dark"
     assert second._display_actions["dark"].isChecked()
     assert second.settings.value("gui/geometry") is not None
@@ -224,6 +228,84 @@ def test_gui_settings_and_display_mode_are_restored_between_windows(tmp_path):
     second.set_display_mode("light")
     second.close()
     app.processEvents()
+
+
+def test_lights_safety_checkbox_defaults_on_and_has_english_tooltip(tmp_path):
+    window = create_window(tmp_path)
+
+    assert window.require_lights.isChecked()
+    assert window.require_lights.objectName() == "requireLightsSource"
+    assert window.lights_search_terms.text() == "Lights"
+    assert window.lights_search_terms.isEnabled()
+    assert window.lights_search_terms.objectName() == "lightsSearchTerms"
+    assert "when enabled" in window.require_lights.toolTip().lower()
+    assert "search terms" in window.require_lights.toolTip().lower()
+
+    window.require_lights.setChecked(False)
+    assert not window.lights_search_terms.isEnabled()
+    window.require_lights.setChecked(True)
+    assert window.lights_search_terms.isEnabled()
+    window.close()
+
+
+def test_empty_enabled_lights_terms_block_scan_and_delete(tmp_path, monkeypatch):
+    window = create_window(tmp_path)
+    window.lights_search_terms.clear()
+    warnings = []
+    monkeypatch.setattr(
+        "wbpp_purge.gui.main_window.QMessageBox.warning",
+        lambda *args: warnings.append(args),
+    )
+
+    window.run_scan()
+    window.delete_selected()
+
+    assert len(warnings) == 2
+    assert window.worker is None
+    assert window.status.text() == "Lights check requires at least one search string."
+    window.close()
+
+
+def test_empty_lights_terms_are_allowed_when_check_is_disabled(tmp_path, monkeypatch):
+    window = create_window(tmp_path)
+    window.lights_search_terms.clear()
+    window.require_lights.setChecked(False)
+    created = []
+
+    class FakeWorker:
+        def __init__(self, *args, **kwargs):
+            created.append((args, kwargs))
+            self.result_ready = FakeSignal()
+            self.failed = FakeSignal()
+            self.finished = FakeSignal()
+
+        def start(self):
+            pass
+
+    class FakeSignal:
+        def connect(self, _callback):
+            pass
+
+    monkeypatch.setattr("wbpp_purge.gui.main_window.ScanWorker", FakeWorker)
+
+    window.run_scan()
+
+    assert len(created) == 1
+    assert created[0][1]["require_lights"] is False
+    assert created[0][1]["light_search_terms"] == ""
+    window._set_scan_busy(False)
+    window.close()
+
+
+def test_old_hidden_files_preference_does_not_hide_files_after_update(tmp_path):
+    settings = QSettings(
+        str(tmp_path / "settings.ini"), QSettings.Format.IniFormat
+    )
+    settings.setValue("gui/showFiles", False)
+    window = MainWindow(settings)
+
+    assert window._show_files_action.isChecked()
+    window.close()
 
 
 def test_dark_mode_has_high_contrast_palette_and_stylesheet(tmp_path):

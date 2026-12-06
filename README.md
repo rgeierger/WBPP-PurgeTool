@@ -1,12 +1,21 @@
 # WBPP Purge Tool v0.1
 
 The tool finds selected PixInsight/WBPP output folders, estimates their size,
-and can delete folders selected in the scan results. It requires the project
-tree to contain supported image files in a `Lights` folder. Calibration
-folders (`Bias`, `Dark`, `DarkFlat`, and `Flat`) are detected when available
-but are optional; some capture workflows, including Seestar sessions, may not
-provide separate calibration frames. Supported extensions include
-FITS, XISF, common TIFF formats, and common DSLR RAW formats.
+and can delete folders selected in the scan results. By default, it requires
+supported image files in a `Lights` folder somewhere under the selected
+project. This safety check can be disabled with **Require Lights source images
+(safety check)**; that setting is enabled by default and remembered per user.
+The adjacent search field accepts one or more case-insensitive folder-name
+substrings separated by commas, spaces, or semicolons; it defaults to `Lights`.
+The search field is disabled when the safety check is off. When enabled, an
+empty search field blocks scanning and purging. Lights are not technically
+needed to find WBPP output folders, and their
+presence does not prove that the specific files and processing data needed to
+regenerate each output are complete. Calibration folders (`Bias`, `Dark`,
+`DarkFlat`, and `Flat`) are detected when available but are optional; some
+capture workflows, including Seestar sessions, may not provide separate
+calibration frames. Supported extensions include FITS, XISF, common TIFF
+formats, and common DSLR RAW formats.
 
 Profiles are cumulative:
 
@@ -20,8 +29,9 @@ WBPP-generated categories should only be added when their folder semantics are
 known.
 
 Candidates are checked by default. Uncheck any folders to keep before purging.
-The table displays rounded MiB values right-aligned and includes a final row
-with the total size of all currently checked candidates.
+The table displays rounded MiB values right-aligned. The bottom status bar
+shows selected space, the total size of all scan candidates, and the selected
+percentage; sizes in the status bar use decimal MB.
 The permanent-delete checkbox is enabled by default, as requested; uncheck it
 to move selected folders to the Recycle Bin. Either operation requires a
 confirmation dialog, and source folders are checked again immediately before
@@ -38,12 +48,13 @@ store on Linux. This includes the project path, purge profile, delete mode,
 display mode, window geometry, and table layout. New setting widgets are
 persisted automatically when given a unique `objectName` and using a supported
 input type (`QLineEdit`, checkbox/radio button, combo box, spin box, or slider).
+The Lights safety checkbox is persisted as well.
 The View menu offers Light, Dark, and up to 20 Qt styles available on the system.
 
 Dry-run results are shown as a compact, expanded directory tree. Only matched
 purge candidate directories are selectable, in the first column. Files are
-hidden by default; enable **View > Show files in tree** to display them with
-platform-provided icons. Double-clicking a displayed file opens it with its
+shown by default; disable **View > Show files in tree** for a folder-only view.
+Files use platform-provided icons. Double-clicking a file opens it with its
 associated application. On Windows, right-click opens the native Shell context
 menu; other platforms show Open and file-manager actions.
 

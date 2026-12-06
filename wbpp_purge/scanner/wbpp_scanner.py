@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 from .classifier import (
@@ -20,8 +21,22 @@ def validate_root(root):
     return project
 
 
-def find_source_directories(root):
+def parse_light_search_terms(value):
+    terms = []
+    seen = set()
+    for term in re.split(r"[,;\s]+", value.strip()):
+        normalized = term.casefold()
+        if normalized and normalized not in seen:
+            terms.append(term)
+            seen.add(normalized)
+    return tuple(terms)
+
+
+def find_source_directories(root, light_search_terms="Lights"):
     project = validate_root(root)
+    terms = parse_light_search_terms(light_search_terms)
+    if not terms:
+        terms = tuple(LIGHT_DIRECTORIES)
     light_candidates = []
     calibration_candidates = []
     image_directories = set()
@@ -31,7 +46,7 @@ def find_source_directories(root):
             continue
         if path.is_dir():
             name = path.name.casefold()
-            if name in LIGHT_DIRECTORIES:
+            if any(term.casefold() in name for term in terms):
                 light_candidates.append(path)
             elif name in CALIBRATION_DIRECTORIES:
                 calibration_candidates.append(path)
@@ -50,17 +65,33 @@ def find_source_directories(root):
 
 
 class Scanner:
-    def scan(self, root, profile="standard"):
+    def scan(
+        self,
+        root,
+        profile="standard",
+        require_lights=True,
+        light_search_terms="Lights",
+    ):
         project = validate_root(root)
         profile_key = profile.casefold()
         if profile_key not in PROFILES:
             raise ValueError(f"Unknown scan profile: {profile}")
 
-        lights, calibration = find_source_directories(project)
-        if not lights:
+        search_terms = parse_light_search_terms(light_search_terms)
+        if require_lights and not search_terms:
+            raise ValueError(
+                "Enter at least one Lights search string, separated by commas, "
+                "spaces, or semicolons."
+            )
+
+        lights, calibration = find_source_directories(
+            project, light_search_terms or "Lights"
+        )
+        if require_lights and not lights:
+            terms = ", ".join(search_terms)
             raise ValueError(
                 "No purge candidates are allowed unless supported image files "
-                "exist in a Lights folder."
+                f"exist in a folder matching one of these Lights search strings: {terms}."
             )
 
         targets = PROFILES[profile_key]
