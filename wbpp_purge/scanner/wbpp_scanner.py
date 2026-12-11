@@ -5,9 +5,11 @@ from .classifier import (
     CALIBRATION_DIRECTORIES,
     IMAGE_SUFFIXES,
     LIGHT_DIRECTORIES,
+    OPTIONAL_SOURCE_CANDIDATE_CATEGORIES,
     PROFILES,
 )
 from .size_calculator import SizeCalculator
+from .timestamp_filter import files_matching_filter
 from wbpp_purge.models.candidate import Candidate
 
 
@@ -30,6 +32,17 @@ def parse_light_search_terms(value):
             terms.append(term)
             seen.add(normalized)
     return tuple(terms)
+
+
+def parse_output_categories(value):
+    categories = []
+    seen = set()
+    for category in re.split(r"[,;\s]+", value.strip()):
+        normalized = category.casefold()
+        if normalized and normalized not in seen:
+            categories.append(normalized)
+            seen.add(normalized)
+    return tuple(categories)
 
 
 def find_source_directories(root, light_search_terms="Lights"):
@@ -71,6 +84,9 @@ class Scanner:
         profile="standard",
         require_lights=True,
         light_search_terms="Lights",
+        timestamp_filter=None,
+        output_categories=None,
+        include_source_categories=False,
     ):
         project = validate_root(root)
         profile_key = profile.casefold()
@@ -95,6 +111,16 @@ class Scanner:
             )
 
         targets = PROFILES[profile_key]
+        if output_categories is not None:
+            configured_categories = parse_output_categories(output_categories)
+            if not configured_categories:
+                raise ValueError(
+                    "Enter at least one WBPP output category, separated by "
+                    "commas, spaces, or semicolons."
+                )
+            targets = targets.intersection(configured_categories)
+        elif include_source_categories:
+            targets = targets.union(OPTIONAL_SOURCE_CANDIDATE_CATEGORIES)
         source_paths = lights + calibration
         candidates = []
 
@@ -104,15 +130,28 @@ class Scanner:
             category = path.name.casefold()
             if category not in targets:
                 continue
-            if any(
+            is_source_category_candidate = (
+                include_source_categories
+                and category in OPTIONAL_SOURCE_CANDIDATE_CATEGORIES
+            )
+            if not is_source_category_candidate and any(
                 path == source or source in path.parents or path in source.parents
                 for source in source_paths
             ):
                 continue
             if any(candidate.path in path.parents for candidate in candidates):
                 continue
+            if timestamp_filter is not None and timestamp_filter.enabled:
+                matching_files = files_matching_filter(path, timestamp_filter)
+                if not matching_files:
+                    continue
+                size_bytes = sum(file.stat().st_size for file in matching_files)
+                files_to_purge = tuple(matching_files)
+            else:
+                size_bytes = SizeCalculator.directory_size(path)
+                files_to_purge = None
             candidates.append(
-                Candidate(path, SizeCalculator.directory_size(path), category)
+                Candidate(path, size_bytes, category, files_to_purge)
             )
 
         return candidates

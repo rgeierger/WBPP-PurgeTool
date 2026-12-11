@@ -3,12 +3,17 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QDateTime, QSettings, Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QTableWidget
 
 from wbpp_purge.gui.main_window import MainWindow
 from wbpp_purge.models.candidate import Candidate
+from wbpp_purge.scanner.classifier import DEFAULT_OUTPUT_CATEGORIES
+from wbpp_purge.scanner.directory_overview import (
+    DirectoryOverview,
+    OverviewGroup,
+)
 
 
 def create_window(tmp_path):
@@ -180,6 +185,116 @@ def test_context_click_delegates_path_and_screen_position(tmp_path, monkeypatch)
     window.close()
 
 
+def test_directory_context_menu_offers_overview_only(tmp_path, monkeypatch):
+    candidate_path = tmp_path / "registered"
+    candidate_path.mkdir()
+    window = create_window(tmp_path)
+    overview_paths = []
+
+    monkeypatch.setattr(
+        window, "show_directory_overview", lambda path: overview_paths.append(path)
+    )
+
+    menu = window._create_directory_context_menu(str(candidate_path))
+
+    assert [action.text() for action in menu.actions()] == [
+        'Provide "Overview"'
+    ]
+    menu.actions()[0].trigger()
+    assert overview_paths == [str(candidate_path)]
+    window.close()
+
+
+def test_directory_overview_table_uses_english_headers_and_human_time(
+    tmp_path, monkeypatch
+):
+    window = create_window(tmp_path)
+    captured = {}
+
+    def inspect_dialog(dialog):
+        table = dialog.findChild(QTableWidget)
+        captured["headers"] = [
+            table.horizontalHeaderItem(index).text()
+            for index in range(table.columnCount())
+        ]
+        captured["integration"] = table.item(0, 4).text()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", inspect_dialog)
+
+    window._display_directory_overview(
+        str(tmp_path),
+        DirectoryOverview(
+            (OverviewGroup("Light", "Ha", 2, 1_000_000, 7320),),
+            (),
+        ),
+    )
+
+    assert captured["headers"] == [
+        "Image Type",
+        "Filter",
+        "File Count",
+        "Used Space (MB)",
+        "Integration Time (hours / minutes)",
+    ]
+    assert captured["integration"] == "2 h 02 min"
+    window.close()
+
+
+def test_directory_overview_runs_in_background_worker(tmp_path, monkeypatch):
+    class FakeSignal:
+        def __init__(self):
+            self.callbacks = []
+
+        def connect(self, callback):
+            self.callbacks.append(callback)
+
+        def emit(self, *args):
+            for callback in self.callbacks:
+                callback(*args)
+
+    workers = []
+
+    class FakeWorker:
+        def __init__(self, directory, parent=None):
+            self.directory = directory
+            self.parent = parent
+            self.overview_ready = FakeSignal()
+            self.failed = FakeSignal()
+            self.finished = FakeSignal()
+            self.started = False
+
+        def isRunning(self):
+            return self.started
+
+        def start(self):
+            self.started = True
+            workers.append(self)
+
+    window = create_window(tmp_path)
+    displayed = []
+    monkeypatch.setattr(
+        "wbpp_purge.gui.main_window.DirectoryOverviewWorker", FakeWorker
+    )
+    monkeypatch.setattr(
+        window,
+        "_display_directory_overview",
+        lambda path, overview: displayed.append((path, overview)),
+    )
+
+    window.show_directory_overview(str(tmp_path))
+
+    assert len(workers) == 1
+    assert workers[0].started
+    assert displayed == []
+    overview = object()
+    workers[0].overview_ready.emit(overview)
+    assert displayed == [(str(tmp_path), overview)]
+    workers[0].finished.emit()
+    assert window.overview_worker is None
+    window.close()
+
+
 def test_scan_busy_cursor_is_restored(tmp_path):
     window = create_window(tmp_path)
 
@@ -248,6 +363,62 @@ def test_lights_safety_checkbox_defaults_on_and_has_english_tooltip(tmp_path):
     window.close()
 
 
+def test_output_category_controls_default_reset_and_disable(tmp_path):
+    window = create_window(tmp_path)
+
+    assert window.require_output_subfolders.isChecked()
+    assert window.require_output_subfolders.text() == (
+        "Require wbpp output subfolders"
+    )
+    assert window.wbpp_output_categories.text() == DEFAULT_OUTPUT_CATEGORIES
+    assert window.wbpp_output_categories.isEnabled()
+    assert window.reset_output_categories.isEnabled()
+    assert "original source images" in (
+        window.require_output_subfolders.toolTip()
+    )
+
+    window.wbpp_output_categories.setText("master")
+    window.reset_output_categories.click()
+    assert window.wbpp_output_categories.text() == DEFAULT_OUTPUT_CATEGORIES
+
+    window.require_output_subfolders.setChecked(False)
+    assert not window.wbpp_output_categories.isEnabled()
+    assert not window.reset_output_categories.isEnabled()
+    window.close()
+
+
+def test_output_category_settings_are_persisted(tmp_path):
+    settings_path = str(tmp_path / "output-category-settings.ini")
+    first = MainWindow(QSettings(settings_path, QSettings.Format.IniFormat))
+    first.require_output_subfolders.setChecked(False)
+    first.wbpp_output_categories.setText("master; registered")
+    first.close()
+
+    second = MainWindow(QSettings(settings_path, QSettings.Format.IniFormat))
+
+    assert not second.require_output_subfolders.isChecked()
+    assert second.wbpp_output_categories.text() == "master; registered"
+    assert not second.wbpp_output_categories.isEnabled()
+    second.close()
+
+
+def test_empty_enabled_output_categories_block_scan(tmp_path, monkeypatch):
+    window = create_window(tmp_path)
+    window.wbpp_output_categories.clear()
+    warnings = []
+    monkeypatch.setattr(
+        "wbpp_purge.gui.main_window.QMessageBox.warning",
+        lambda *args: warnings.append(args),
+    )
+
+    window.run_scan()
+
+    assert len(warnings) == 1
+    assert window.worker is None
+    assert window.status.text() == "WBPP output categories are required."
+    window.close()
+
+
 def test_empty_enabled_lights_terms_block_scan_and_delete(tmp_path, monkeypatch):
     window = create_window(tmp_path)
     window.lights_search_terms.clear()
@@ -293,7 +464,78 @@ def test_empty_lights_terms_are_allowed_when_check_is_disabled(tmp_path, monkeyp
     assert len(created) == 1
     assert created[0][1]["require_lights"] is False
     assert created[0][1]["light_search_terms"] == ""
+    assert created[0][1]["output_categories"] == DEFAULT_OUTPUT_CATEGORIES
+    assert created[0][1]["include_source_categories"] is False
+    window.require_output_subfolders.setChecked(False)
+    window.run_scan()
+    assert created[-1][1]["output_categories"] is None
+    assert created[-1][1]["include_source_categories"] is True
     window._set_scan_busy(False)
+    window.close()
+
+
+def test_timestamp_filter_defaults_off_and_file_mode_defaults_on(tmp_path):
+    window = create_window(tmp_path)
+
+    assert not window.timestamp_enabled.isChecked()
+    assert not window.timestamp_between.isEnabled()
+    assert window.matching_files_only.isChecked()
+    assert not window.matching_files_only.isEnabled()
+    window.timestamp_enabled.setChecked(True)
+    assert window.timestamp_between.isEnabled()
+    assert window.timestamp_start.isEnabled()
+    assert not window.timestamp_age.isEnabled()
+    window.timestamp_older.setChecked(True)
+    assert not window.timestamp_start.isEnabled()
+    assert window.timestamp_age.isEnabled()
+    assert window.timestamp_unit.isEnabled()
+    window.close()
+
+
+def test_timestamp_settings_are_persisted(tmp_path):
+    settings_path = str(tmp_path / "timestamp-settings.ini")
+    first = MainWindow(QSettings(settings_path, QSettings.Format.IniFormat))
+    first.timestamp_enabled.setChecked(True)
+    first.timestamp_not_older.setChecked(True)
+    first.timestamp_age.setValue(3)
+    first.timestamp_unit.setCurrentIndex(2)
+    first.matching_files_only.setChecked(False)
+    expected_date = QDateTime.fromString(
+        "2025-01-02T03:04:05", Qt.DateFormat.ISODate
+    )
+    first.timestamp_start.setDateTime(expected_date)
+    first.close()
+
+    second = MainWindow(QSettings(settings_path, QSettings.Format.IniFormat))
+
+    assert second.timestamp_enabled.isChecked()
+    assert second.timestamp_not_older.isChecked()
+    assert second.timestamp_age.value() == 3
+    assert second.timestamp_unit.currentData() == "weeks"
+    assert not second.matching_files_only.isChecked()
+    assert second.timestamp_start.dateTime() == expected_date
+    second.close()
+
+
+def test_invalid_timestamp_range_blocks_scan(tmp_path, monkeypatch):
+    window = create_window(tmp_path)
+    window.timestamp_enabled.setChecked(True)
+    window.timestamp_start.setDateTime(
+        QDateTime.fromString("2026-12-02T00:00:00", Qt.DateFormat.ISODate)
+    )
+    window.timestamp_end.setDateTime(
+        QDateTime.fromString("2026-12-01T00:00:00", Qt.DateFormat.ISODate)
+    )
+    warnings = []
+    monkeypatch.setattr(
+        "wbpp_purge.gui.main_window.QMessageBox.warning",
+        lambda *args: warnings.append(args),
+    )
+
+    window.run_scan()
+
+    assert len(warnings) == 1
+    assert window.worker is None
     window.close()
 
 

@@ -29,6 +29,21 @@ IMAGE_SUFFIXES = (
     ".dng",
 )
 
+DEFAULT_OUTPUT_CATEGORIES = (
+    "registered, debayered, local_normalization, weights, drizzle, "
+    "calibrated, master"
+)
+OPTIONAL_SOURCE_CANDIDATE_CATEGORIES = {
+    "light",
+    "lights",
+    "bias",
+    "biases",
+    "dark",
+    "darks",
+    "flat",
+    "flats",
+}
+
 CONSERVATIVE = {
     "registered",
     "debayered",
@@ -36,7 +51,7 @@ CONSERVATIVE = {
     "weights",
     "drizzle",
 }
-STANDARD = CONSERVATIVE | {"calibrated"}
+STANDARD = CONSERVATIVE | {"calibrated", "master"}
 AGGRESSIVE = STANDARD
 PROFILES = {
     "conservative": CONSERVATIVE,

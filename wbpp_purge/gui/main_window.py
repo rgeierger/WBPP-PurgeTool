@@ -1,7 +1,7 @@
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QFileInfo, QSettings, Qt
+from PySide6.QtCore import QDate, QDateTime, QFileInfo, QSettings, QTime, Qt
 from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QPalette
 from PySide6.QtWidgets import (
     QApplication,
@@ -9,6 +9,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QDialog,
+    QDialogButtonBox,
+    QDateTimeEdit,
     QFileDialog,
     QFileIconProvider,
     QFrame,
@@ -29,19 +32,28 @@ from PySide6.QtWidgets import (
     QStatusBar,
     QTreeWidget,
     QTreeWidgetItem,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from wbpp_purge.models.candidate import Candidate
 from wbpp_purge.purger import purge_candidates
+from wbpp_purge.scanner.classifier import DEFAULT_OUTPUT_CATEGORIES
+from wbpp_purge.scanner.directory_overview import format_integration_time
+from wbpp_purge.scanner.timestamp_filter import TimestampFilter, age_cutoff
 from wbpp_purge.utils.explorer import (
     open_path,
     reveal,
     show_native_context_menu,
 )
-from wbpp_purge.scanner.wbpp_scanner import parse_light_search_terms
+from wbpp_purge.scanner.wbpp_scanner import (
+    parse_light_search_terms,
+    parse_output_categories,
+)
 from wbpp_purge.workers.scan_worker import ScanWorker
+from wbpp_purge.workers.overview_worker import DirectoryOverviewWorker
 
 
 class MainWindow(QMainWindow):
@@ -52,8 +64,12 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("WBPP Purge Tool v0.1")
         self.resize(1180, 820)
         self.worker = None
+        self.overview_worker = None
         self.current_profile = None
+        self.current_timestamp_filter = None
+        self.current_output_categories = None
         self._last_candidates = []
+        self._candidate_files_to_purge = {}
         self._scan_cursor_active = False
         self.settings = (
             settings
@@ -142,6 +158,187 @@ class MainWindow(QMainWindow):
         lights_check_layout.addWidget(self.lights_search_terms, 1)
         layout.addLayout(lights_check_layout)
 
+        self.require_output_subfolders = QCheckBox(
+            "Require wbpp output subfolders"
+        )
+        self.require_output_subfolders.setObjectName("requireWbppOutputSubfolders")
+        self.require_output_subfolders.setChecked(True)
+        self.require_output_subfolders.setToolTip(
+            "When enabled, only the configured WBPP output folder names are "
+            "considered, subject to the selected purge profile. When disabled, "
+            "Lights, Bias, Darks, and Flats folders are also included; these "
+            "may contain original source images."
+        )
+        self.wbpp_output_categories = QLineEdit(DEFAULT_OUTPUT_CATEGORIES)
+        self.wbpp_output_categories.setObjectName("wbppOutputCategories")
+        self.wbpp_output_categories.setPlaceholderText(
+            "registered, debayered, local_normalization, weights, drizzle, "
+            "calibrated, master"
+        )
+        self.wbpp_output_categories.setToolTip(
+            "Category names are separated by commas, spaces, or semicolons. "
+            "The selected purge profile still limits which categories can be "
+            "purged."
+        )
+        self.reset_output_categories = QPushButton("Reset")
+        self.reset_output_categories.setObjectName("resetWbppOutputCategories")
+        self.reset_output_categories.clicked.connect(
+            lambda: self.wbpp_output_categories.setText(
+                DEFAULT_OUTPUT_CATEGORIES
+            )
+        )
+        output_categories_layout = QHBoxLayout()
+        output_categories_layout.addWidget(self.require_output_subfolders)
+        output_categories_layout.addWidget(self.wbpp_output_categories, 1)
+        output_categories_layout.addWidget(self.reset_output_categories)
+        layout.addLayout(output_categories_layout)
+        self.require_output_subfolders.toggled.connect(
+            self._update_output_category_controls
+        )
+        self.require_output_subfolders.toggled.connect(
+            self._handle_output_category_settings_changed
+        )
+        self.wbpp_output_categories.textChanged.connect(
+            self._handle_output_category_settings_changed
+        )
+        self._update_output_category_controls()
+
+        timestamp_group = QGroupBox("Timestamp restriction")
+        timestamp_layout = QVBoxLayout(timestamp_group)
+        timestamp_header = QHBoxLayout()
+        self.timestamp_enabled = QCheckBox("Filter by modification time")
+        self.timestamp_enabled.setObjectName("timestampFilterEnabled")
+        self.timestamp_enabled.setToolTip(
+            "Restrict the files affected by the purge according to their "
+            "last-modified timestamp."
+        )
+        timestamp_header.addWidget(self.timestamp_enabled)
+        timestamp_header.addStretch(1)
+        timestamp_header.addWidget(QLabel("Timestamp field: Modified"))
+        timestamp_layout.addLayout(timestamp_header)
+
+        self.timestamp_mode_group = QButtonGroup(self)
+        self.timestamp_between = QRadioButton("Between")
+        self.timestamp_between.setObjectName("timestampModeBetween")
+        self.timestamp_older = QRadioButton("Older than")
+        self.timestamp_older.setObjectName("timestampModeOlder")
+        self.timestamp_not_older = QRadioButton("Not older than")
+        self.timestamp_not_older.setObjectName("timestampModeNotOlder")
+        self.timestamp_between.setChecked(True)
+        for button in (
+            self.timestamp_between,
+            self.timestamp_older,
+            self.timestamp_not_older,
+        ):
+            self.timestamp_mode_group.addButton(button)
+
+        self.timestamp_start = QDateTimeEdit()
+        self.timestamp_start.setObjectName("timestampStart")
+        self.timestamp_start.setCalendarPopup(True)
+        self.timestamp_start.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        self.timestamp_start.setDateTime(
+            QDateTime(QDate(1970, 1, 1), QTime(0, 0, 0))
+        )
+        self.timestamp_end = QDateTimeEdit()
+        self.timestamp_end.setObjectName("timestampEnd")
+        self.timestamp_end.setCalendarPopup(True)
+        self.timestamp_end.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        self.timestamp_end.setDateTime(QDateTime.currentDateTime())
+
+        between_layout = QHBoxLayout()
+        between_layout.addWidget(self.timestamp_between)
+        between_layout.addSpacing(12)
+        between_layout.addWidget(QLabel("From"))
+        between_layout.addWidget(self.timestamp_start)
+        between_layout.addWidget(QLabel("to"))
+        between_layout.addWidget(self.timestamp_end)
+        between_layout.addStretch(1)
+        timestamp_layout.addLayout(between_layout)
+
+        self.timestamp_age = QSpinBox()
+        self.timestamp_age.setObjectName("timestampAge")
+        self.timestamp_age.setRange(1, 10000)
+        self.timestamp_age.setValue(1)
+        self.timestamp_unit = QComboBox()
+        self.timestamp_unit.setObjectName("timestampUnit")
+        for label, unit in (
+            ("Hour(s)", "hours"),
+            ("Day(s)", "days"),
+            ("Week(s)", "weeks"),
+            ("Month(s)", "months"),
+            ("Year(s)", "years"),
+        ):
+            self.timestamp_unit.addItem(label, unit)
+        self.timestamp_unit.setCurrentIndex(1)
+
+        older_layout = QHBoxLayout()
+        older_layout.addWidget(self.timestamp_older)
+        older_layout.addStretch(1)
+        timestamp_layout.addLayout(older_layout)
+
+        not_older_layout = QHBoxLayout()
+        not_older_layout.addWidget(self.timestamp_not_older)
+        not_older_layout.addStretch(1)
+        timestamp_layout.addLayout(not_older_layout)
+
+        age_layout = QHBoxLayout()
+        age_layout.addWidget(QLabel("Relative age"))
+        age_layout.addWidget(self.timestamp_age)
+        age_layout.addWidget(self.timestamp_unit)
+        age_layout.addStretch(1)
+        timestamp_layout.addLayout(age_layout)
+
+        self.matching_files_only = QCheckBox(
+            "Delete matching files individually; keep files that do not match"
+        )
+        self.matching_files_only.setObjectName("timestampMatchingFilesOnly")
+        self.matching_files_only.setChecked(True)
+        self.matching_files_only.setToolTip(
+            "When enabled, delete only files that match the timestamp condition. "
+            "When disabled, delete a whole selected candidate folder only if "
+            "every file in it matches."
+        )
+        timestamp_layout.addWidget(self.matching_files_only)
+        layout.addWidget(timestamp_group)
+
+        self._timestamp_mode_controls = [
+            self.timestamp_between,
+            self.timestamp_older,
+            self.timestamp_not_older,
+            self.timestamp_start,
+            self.timestamp_end,
+            self.timestamp_age,
+            self.timestamp_unit,
+            self.matching_files_only,
+        ]
+        self.timestamp_enabled.toggled.connect(self._update_timestamp_controls)
+        self.timestamp_enabled.toggled.connect(
+            self._handle_timestamp_settings_changed
+        )
+        for button in (
+            self.timestamp_between,
+            self.timestamp_older,
+            self.timestamp_not_older,
+        ):
+            button.toggled.connect(self._update_timestamp_controls)
+            button.toggled.connect(self._handle_timestamp_settings_changed)
+        self.timestamp_start.dateTimeChanged.connect(
+            self._handle_timestamp_settings_changed
+        )
+        self.timestamp_end.dateTimeChanged.connect(
+            self._handle_timestamp_settings_changed
+        )
+        self.timestamp_age.valueChanged.connect(
+            self._handle_timestamp_settings_changed
+        )
+        self.timestamp_unit.currentIndexChanged.connect(
+            self._handle_timestamp_settings_changed
+        )
+        self.matching_files_only.toggled.connect(
+            self._handle_timestamp_settings_changed
+        )
+        self._update_timestamp_controls()
+
         profile_group = QGroupBox("Purge profile")
         profile_layout = QHBoxLayout(profile_group)
         profile_layout.setSpacing(10)
@@ -165,7 +362,7 @@ class MainWindow(QMainWindow):
         )
         descriptions = (
             "registered, debayered, local_normalization, weights, drizzle",
-            "Conservative files plus calibrated",
+            "Conservative files plus calibrated and master",
             "All recognized files (currently same as Standard)",
         )
         for button, description in zip(
@@ -380,7 +577,7 @@ class MainWindow(QMainWindow):
                 border: 1px solid {border};
                 border-radius: 7px;
             }}
-            QLineEdit, QTreeWidget {{
+            QLineEdit, QDateTimeEdit, QSpinBox, QComboBox, QTreeWidget {{
                 background: {base};
                 color: {text};
                 border: 1px solid {border};
@@ -500,6 +697,7 @@ class MainWindow(QMainWindow):
     def _setting_widgets(self):
         supported_types = (
             QLineEdit,
+            QDateTimeEdit,
             QCheckBox,
             QRadioButton,
             QComboBox,
@@ -517,6 +715,8 @@ class MainWindow(QMainWindow):
         for widget in self._setting_widgets():
             if isinstance(widget, QLineEdit):
                 widget.editingFinished.connect(self.save_settings)
+            elif isinstance(widget, QDateTimeEdit):
+                widget.dateTimeChanged.connect(self.save_settings)
             elif isinstance(widget, (QCheckBox, QRadioButton)):
                 widget.toggled.connect(self.save_settings)
             elif isinstance(widget, QComboBox):
@@ -536,6 +736,12 @@ class MainWindow(QMainWindow):
                 continue
             if isinstance(widget, QLineEdit):
                 widget.setText(str(value))
+            elif isinstance(widget, QDateTimeEdit):
+                date_time = QDateTime.fromString(
+                    str(value), Qt.DateFormat.ISODate
+                )
+                if date_time.isValid():
+                    widget.setDateTime(date_time)
             elif isinstance(widget, (QCheckBox, QRadioButton)):
                 widget.setChecked(value in (True, 1, "true", "1"))
             elif isinstance(widget, QComboBox):
@@ -563,6 +769,8 @@ class MainWindow(QMainWindow):
         for widget in self._setting_widgets():
             if isinstance(widget, QLineEdit):
                 value = widget.text()
+            elif isinstance(widget, QDateTimeEdit):
+                value = widget.dateTime().toString(Qt.DateFormat.ISODate)
             elif isinstance(widget, (QCheckBox, QRadioButton)):
                 value = widget.isChecked()
             elif isinstance(widget, QComboBox):
@@ -600,8 +808,106 @@ class MainWindow(QMainWindow):
             return "aggressive"
         return "standard"
 
+    def _update_timestamp_controls(self, *_):
+        enabled = self.timestamp_enabled.isChecked()
+        between_selected = self.timestamp_between.isChecked()
+        for control in self._timestamp_mode_controls[:3]:
+            control.setEnabled(enabled)
+        self.timestamp_start.setEnabled(enabled and between_selected)
+        self.timestamp_end.setEnabled(enabled and between_selected)
+        self.timestamp_age.setEnabled(enabled and not between_selected)
+        self.timestamp_unit.setEnabled(enabled and not between_selected)
+        self.matching_files_only.setEnabled(enabled)
+
+    def _handle_timestamp_settings_changed(self, *_):
+        if self._restoring_settings:
+            return
+        self.save_settings()
+        if self._last_candidates:
+            self.delete_button.setEnabled(False)
+            self.status.setText(
+                "Timestamp settings changed. Run Dry Run again before purging."
+            )
+
+    def _update_output_category_controls(self, *_):
+        enabled = self.require_output_subfolders.isChecked()
+        self.wbpp_output_categories.setEnabled(enabled)
+        self.reset_output_categories.setEnabled(enabled)
+
+    def _handle_output_category_settings_changed(self, *_):
+        if self._restoring_settings:
+            return
+        self.save_settings()
+        if self._last_candidates:
+            self.delete_button.setEnabled(False)
+            self.status.setText(
+                "WBPP output category settings changed. Run Dry Run again "
+                "before purging."
+            )
+
+    def _validate_output_categories(self):
+        if not self.require_output_subfolders.isChecked():
+            return True
+        if parse_output_categories(self.wbpp_output_categories.text()):
+            return True
+
+        message = (
+            "Enter at least one WBPP output category, separated by commas, "
+            "spaces, or semicolons."
+        )
+        self.status.setText("WBPP output categories are required.")
+        QMessageBox.warning(self, "Output categories required", message)
+        self.wbpp_output_categories.setFocus()
+        return False
+
+    def _selected_output_categories(self):
+        if not self.require_output_subfolders.isChecked():
+            return None
+        return self.wbpp_output_categories.text()
+
+    def _create_timestamp_filter(self):
+        enabled = self.timestamp_enabled.isChecked()
+        if self.timestamp_between.isChecked():
+            mode = "between"
+        elif self.timestamp_older.isChecked():
+            mode = "older"
+        else:
+            mode = "not_older"
+
+        if mode == "between":
+            start = self.timestamp_start.dateTime().toSecsSinceEpoch()
+            end = self.timestamp_end.dateTime().toSecsSinceEpoch() + 0.999999
+            if enabled and start > end:
+                raise ValueError(
+                    "The timestamp range start must not be later than its end."
+                )
+            cutoff = 0
+        else:
+            start = 0
+            end = 0
+            cutoff = age_cutoff(
+                self.timestamp_age.value(),
+                self.timestamp_unit.currentData(),
+            )
+
+        return TimestampFilter(
+            enabled=enabled,
+            mode=mode,
+            start_timestamp=start,
+            end_timestamp=end,
+            cutoff_timestamp=cutoff,
+            matching_files_only=self.matching_files_only.isChecked(),
+        )
+
     def run_scan(self):
         if not self._validate_lights_search_terms():
+            return
+        if not self._validate_output_categories():
+            return
+        try:
+            timestamp_filter = self._create_timestamp_filter()
+        except ValueError as error:
+            QMessageBox.warning(self, "Invalid timestamp filter", str(error))
             return
 
         self.tree.clear()
@@ -613,12 +919,19 @@ class MainWindow(QMainWindow):
         self.status.setText("Scanning project...")
 
         self.current_profile = self.selected_profile()
+        self.current_timestamp_filter = timestamp_filter
+        self.current_output_categories = self._selected_output_categories()
         self.worker = ScanWorker(
             self.path.text(),
             self.current_profile,
             parent=self,
             require_lights=self.require_lights.isChecked(),
             light_search_terms=self.lights_search_terms.text(),
+            timestamp_filter=timestamp_filter,
+            output_categories=self.current_output_categories,
+            include_source_categories=(
+                not self.require_output_subfolders.isChecked()
+            ),
         )
         self.worker.result_ready.connect(self.populate_candidates)
         self.worker.failed.connect(self.scan_failed)
@@ -627,6 +940,10 @@ class MainWindow(QMainWindow):
 
     def populate_candidates(self, candidates):
         self._last_candidates = list(candidates)
+        self._candidate_files_to_purge = {
+            Path(candidate.path).resolve(): candidate.files_to_purge
+            for candidate in candidates
+        }
         self.tree.blockSignals(True)
         self.tree.clear()
         self._candidate_items = []
@@ -732,6 +1049,16 @@ class MainWindow(QMainWindow):
             item.setData(0, Qt.ItemDataRole.UserRole, str(path))
             item.setData(0, Qt.ItemDataRole.UserRole + 2, True)
             item.setToolTip(1, str(path))
+            if (
+                self.current_timestamp_filter is not None
+                and self.current_timestamp_filter.enabled
+                and not self.current_timestamp_filter.matches(path.stat().st_mtime)
+            ):
+                item.setToolTip(
+                    1,
+                    f"{path}\nWill be kept: outside the active timestamp filter.",
+                )
+                item.setForeground(1, self.palette().color(QPalette.ColorRole.Mid))
             item.setTextAlignment(
                 2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
@@ -804,6 +1131,20 @@ class MainWindow(QMainWindow):
     def delete_selected(self):
         if not self._validate_lights_search_terms():
             return
+        if not self._validate_output_categories():
+            return
+        if self.current_timestamp_filter is None:
+            QMessageBox.information(
+                self, "Dry Run required", "Run Dry Run before purging."
+            )
+            return
+        if self._selected_output_categories() != self.current_output_categories:
+            QMessageBox.information(
+                self,
+                "Dry Run required",
+                "WBPP output category settings changed. Run Dry Run before purging.",
+            )
+            return
 
         candidates = []
         for item in self._candidate_items:
@@ -814,6 +1155,9 @@ class MainWindow(QMainWindow):
                     Path(item.data(0, Qt.ItemDataRole.UserRole)),
                     item.data(2, Qt.ItemDataRole.UserRole),
                     item.text(1),
+                    self._candidate_files_to_purge.get(
+                        Path(item.data(0, Qt.ItemDataRole.UserRole)).resolve()
+                    ),
                 )
             )
 
@@ -828,12 +1172,36 @@ class MainWindow(QMainWindow):
             if self.permanent_delete.isChecked()
             else "move to the Recycle Bin"
         )
+        if (
+            self.current_timestamp_filter.enabled
+            and self.current_timestamp_filter.matching_files_only
+        ):
+            selection_description = (
+                f"matching files within {len(candidates)} selected folder(s)"
+            )
+        elif self.current_timestamp_filter.enabled:
+            selection_description = (
+                f"{len(candidates)} selected folder(s), only if every file "
+                "matches the timestamp condition"
+            )
+        else:
+            selection_description = f"{len(candidates)} selected folder(s)"
         paths = "\n".join(str(candidate.path) for candidate in candidates)
+        if self.current_output_categories is None:
+            confirmation_note = (
+                "Lights, Bias, Darks, and Flats folders may contain original "
+                "source images and can be deleted in this mode. Continue only "
+                "if this is intended."
+            )
+        else:
+            confirmation_note = (
+                "The tool will recheck that source images are still present."
+            )
         confirmation = QMessageBox.warning(
             self,
             "Confirm purge",
-            f"This will {mode} {len(candidates)} folder(s):\n\n{paths}\n\n"
-            "The tool will recheck that source images are still present. Continue?",
+            f"This will {mode} {selection_description}:\n\n{paths}\n\n"
+            f"{confirmation_note} Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -848,15 +1216,27 @@ class MainWindow(QMainWindow):
                 permanently=self.permanent_delete.isChecked(),
                 require_lights=self.require_lights.isChecked(),
                 light_search_terms=self.lights_search_terms.text(),
+                timestamp_filter=self.current_timestamp_filter,
+                output_categories=self.current_output_categories,
+                include_source_categories=(
+                    self.current_output_categories is None
+                ),
             )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "Purge failed", str(error))
             self.run_scan()
             return
 
-        QMessageBox.information(
-            self, "Purge complete", f"Removed {len(removed)} selected folder(s)."
-        )
+        if (
+            self.current_timestamp_filter.enabled
+            and self.current_timestamp_filter.matching_files_only
+        ):
+            completion_message = (
+                f"Removed matching files from {len(removed)} selected folder(s)."
+            )
+        else:
+            completion_message = f"Removed {len(removed)} selected folder(s)."
+        QMessageBox.information(self, "Purge complete", completion_message)
         self.run_scan()
 
     def ctx(self, position):
@@ -866,6 +1246,10 @@ class MainWindow(QMainWindow):
 
         path = item.data(0, Qt.ItemDataRole.UserRole)
         global_position = self.tree.mapToGlobal(position)
+        if Path(path).is_dir():
+            self._create_directory_context_menu(path).exec(global_position)
+            return
+
         try:
             if show_native_context_menu(
                 path,
@@ -889,6 +1273,107 @@ class MainWindow(QMainWindow):
                 reveal(path)
         except OSError as error:
             QMessageBox.critical(self, "Could not open path", str(error))
+
+    def _create_directory_context_menu(self, directory):
+        menu = QMenu(self)
+        overview_action = menu.addAction('Provide "Overview"')
+        overview_action.setEnabled(
+            self.overview_worker is None or not self.overview_worker.isRunning()
+        )
+        overview_action.triggered.connect(
+            lambda: self.show_directory_overview(directory)
+        )
+        return menu
+
+    def show_directory_overview(self, directory):
+        if self.overview_worker is not None and self.overview_worker.isRunning():
+            return
+        self.statusBar().showMessage("Creating directory overview from Lights folders...")
+        self.overview_worker = DirectoryOverviewWorker(directory, parent=self)
+        self.overview_worker.overview_ready.connect(
+            lambda overview, path=directory: self._display_directory_overview(
+                path, overview
+            )
+        )
+        self.overview_worker.failed.connect(self._directory_overview_failed)
+        self.overview_worker.finished.connect(self._directory_overview_finished)
+        self.overview_worker.start()
+
+    def _directory_overview_failed(self, message):
+        QMessageBox.critical(self, "Could not create overview", message)
+
+    def _directory_overview_finished(self):
+        self.overview_worker = None
+        self.statusBar().clearMessage()
+
+    def _display_directory_overview(self, directory, overview):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f'Directory Overview - "{Path(directory).name}"')
+        dialog.resize(780, 440)
+        layout = QVBoxLayout(dialog)
+        file_count = sum(group.file_count for group in overview.groups)
+        layout.addWidget(QLabel(f"Files included: {file_count}"))
+
+        if overview.unreadable_files:
+            warning = QLabel(
+                f"Could not read metadata for {len(overview.unreadable_files)} "
+                "file(s). They are included as Unknown / Unspecified with "
+                "0 seconds integration time."
+            )
+            warning.setWordWrap(True)
+            warning.setStyleSheet("color: #b54708;")
+            warning.setToolTip(
+                "\n".join(str(path) for path in overview.unreadable_files)
+            )
+            layout.addWidget(warning)
+        elif not overview.groups:
+            layout.addWidget(QLabel("No FITS, FIT, or XISF files found."))
+
+        table = QTableWidget(len(overview.groups), 5, dialog)
+        table.setHorizontalHeaderLabels(
+            [
+                "Image Type",
+                "Filter",
+                "File Count",
+                "Used Space (MB)",
+                "Integration Time (hours / minutes)",
+            ]
+        )
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.setAlternatingRowColors(True)
+        table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.ResizeToContents
+        )
+        table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch
+        )
+        for column in (2, 3, 4):
+            table.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents
+            )
+        for row, group in enumerate(overview.groups):
+            values = (
+                group.image_type,
+                group.filter_name,
+                str(group.file_count),
+                f"{group.size_bytes / 1_000_000:,.2f}",
+                format_integration_time(group.integration_seconds),
+            )
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                if column >= 2:
+                    cell.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight
+                        | Qt.AlignmentFlag.AlignVCenter
+                    )
+                table.setItem(row, column, cell)
+        layout.addWidget(table, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok, parent=dialog)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def handle_item_double_click(self, item, _column):
         path = item.data(0, Qt.ItemDataRole.UserRole)
