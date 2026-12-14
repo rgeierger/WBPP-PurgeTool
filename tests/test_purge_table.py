@@ -311,6 +311,48 @@ def test_scan_busy_cursor_is_restored(tmp_path):
     window.close()
 
 
+def test_dry_run_button_is_next_to_delete_and_uses_hair_dryer_icon(tmp_path):
+    window = create_window(tmp_path)
+    window.show()
+    window._test_app.processEvents()
+
+    assert window.scan_button.text() == "Dry Run"
+    assert window.scan_button.geometry().right() < window.delete_button.geometry().left()
+    assert not window.scan_button.icon().isNull()
+    assert not window.scan_button.icon().pixmap(32, 32).isNull()
+
+    window.close()
+
+
+def test_timestamp_restriction_section_can_be_collapsed_and_expanded(tmp_path):
+    window = create_window(tmp_path)
+
+    assert not window.timestamp_content.isHidden()
+    assert window.timestamp_collapse_button.arrowType() == Qt.ArrowType.DownArrow
+
+    window.timestamp_collapse_button.click()
+    assert window.timestamp_content.isHidden()
+    assert window.timestamp_collapse_button.arrowType() == Qt.ArrowType.RightArrow
+
+    window.timestamp_collapse_button.click()
+    assert not window.timestamp_content.isHidden()
+    assert window.timestamp_collapse_button.arrowType() == Qt.ArrowType.DownArrow
+    window.close()
+
+
+def test_timestamp_section_expanded_state_is_persisted(tmp_path):
+    settings_path = str(tmp_path / "timestamp-section-settings.ini")
+    first = MainWindow(QSettings(settings_path, QSettings.Format.IniFormat))
+    first.timestamp_collapse_button.click()
+    first.close()
+
+    second = MainWindow(QSettings(settings_path, QSettings.Format.IniFormat))
+
+    assert not second.timestamp_collapse_button.isChecked()
+    assert second.timestamp_content.isHidden()
+    second.close()
+
+
 def test_gui_settings_and_display_mode_are_restored_between_windows(tmp_path):
     settings_path = str(tmp_path / "settings.ini")
     app = QApplication.instance() or QApplication([])

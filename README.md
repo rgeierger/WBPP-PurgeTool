@@ -20,10 +20,9 @@ formats, and common DSLR RAW formats.
 Profiles are cumulative:
 
 - **Conservative:** `registered`, `debayered`, `local_normalization`, `weights`, `drizzle`
-- **Standard:** conservative outputs plus `calibrated`, `master`
-- **Aggressive:** all currently recognized derived outputs, including `calibrated` and `master`
+- **Standard:** conservative outputs plus `calibrated`
+- **Aggressive:** Standard outputs plus `master`
 
-The aggressive profile currently has the same candidate set as Standard.
 Additional WBPP-generated categories should only be added when their folder
 semantics are known.
 
@@ -54,10 +53,11 @@ other files in the candidate folder are kept. Uncheck **Delete matching files
 individually** to require every file in a candidate folder to match before
 removing the whole folder. A new Dry Run is required after changing timestamp
 settings; the purge uses the exact timestamp criteria from that Dry Run.
+The timestamp restriction panel can be collapsed and expanded; its display
+state is remembered with the other GUI preferences.
 
 Conservative covers `registered`, `debayered`, `local_normalization`, `weights`,
-and `drizzle`; Standard adds `calibrated`. Aggressive currently covers the same
-recognized categories as Standard.
+and `drizzle`; Standard adds `calibrated`; Aggressive adds `master`.
 
 GUI preferences are stored per user through Qt `QSettings` using the operating
 system's native mechanism (`NativeFormat`, `UserScope`): Windows Registry on

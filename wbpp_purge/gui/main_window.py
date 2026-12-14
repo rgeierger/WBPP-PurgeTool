@@ -2,7 +2,17 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QDateTime, QFileInfo, QSettings, QTime, Qt
-from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QPalette
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QCursor,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -34,6 +44,7 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -113,11 +124,8 @@ class MainWindow(QMainWindow):
         heading.addStretch(1)
         self.scan_button = QPushButton("Dry Run")
         self.scan_button.setObjectName("scanButton")
-        self.scan_button.setIcon(
-            QApplication.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload)
-        )
+        self.scan_button.setIcon(self._hair_dryer_icon())
         self.scan_button.clicked.connect(self.run_scan)
-        heading.addWidget(self.scan_button)
         layout.addLayout(heading)
 
         project_group = QGroupBox("Project folder")
@@ -203,8 +211,22 @@ class MainWindow(QMainWindow):
         )
         self._update_output_category_controls()
 
-        timestamp_group = QGroupBox("Timestamp restriction")
+        timestamp_group = QGroupBox()
         timestamp_layout = QVBoxLayout(timestamp_group)
+        self.timestamp_collapse_button = QToolButton()
+        self.timestamp_collapse_button.setObjectName("timestampCollapseButton")
+        self.timestamp_collapse_button.setText("Timestamp restriction")
+        self.timestamp_collapse_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.timestamp_collapse_button.setArrowType(Qt.ArrowType.DownArrow)
+        self.timestamp_collapse_button.setCheckable(True)
+        self.timestamp_collapse_button.setChecked(True)
+        self.timestamp_collapse_button.setAutoRaise(True)
+        timestamp_layout.addWidget(self.timestamp_collapse_button)
+        self.timestamp_content = QWidget()
+        timestamp_content_layout = QVBoxLayout(self.timestamp_content)
+        timestamp_content_layout.setContentsMargins(0, 0, 0, 0)
         timestamp_header = QHBoxLayout()
         self.timestamp_enabled = QCheckBox("Filter by modification time")
         self.timestamp_enabled.setObjectName("timestampFilterEnabled")
@@ -215,7 +237,7 @@ class MainWindow(QMainWindow):
         timestamp_header.addWidget(self.timestamp_enabled)
         timestamp_header.addStretch(1)
         timestamp_header.addWidget(QLabel("Timestamp field: Modified"))
-        timestamp_layout.addLayout(timestamp_header)
+        timestamp_content_layout.addLayout(timestamp_header)
 
         self.timestamp_mode_group = QButtonGroup(self)
         self.timestamp_between = QRadioButton("Between")
@@ -253,7 +275,7 @@ class MainWindow(QMainWindow):
         between_layout.addWidget(QLabel("to"))
         between_layout.addWidget(self.timestamp_end)
         between_layout.addStretch(1)
-        timestamp_layout.addLayout(between_layout)
+        timestamp_content_layout.addLayout(between_layout)
 
         self.timestamp_age = QSpinBox()
         self.timestamp_age.setObjectName("timestampAge")
@@ -274,19 +296,19 @@ class MainWindow(QMainWindow):
         older_layout = QHBoxLayout()
         older_layout.addWidget(self.timestamp_older)
         older_layout.addStretch(1)
-        timestamp_layout.addLayout(older_layout)
+        timestamp_content_layout.addLayout(older_layout)
 
         not_older_layout = QHBoxLayout()
         not_older_layout.addWidget(self.timestamp_not_older)
         not_older_layout.addStretch(1)
-        timestamp_layout.addLayout(not_older_layout)
+        timestamp_content_layout.addLayout(not_older_layout)
 
         age_layout = QHBoxLayout()
         age_layout.addWidget(QLabel("Relative age"))
         age_layout.addWidget(self.timestamp_age)
         age_layout.addWidget(self.timestamp_unit)
         age_layout.addStretch(1)
-        timestamp_layout.addLayout(age_layout)
+        timestamp_content_layout.addLayout(age_layout)
 
         self.matching_files_only = QCheckBox(
             "Delete matching files individually; keep files that do not match"
@@ -298,8 +320,13 @@ class MainWindow(QMainWindow):
             "When disabled, delete a whole selected candidate folder only if "
             "every file in it matches."
         )
-        timestamp_layout.addWidget(self.matching_files_only)
+        timestamp_content_layout.addWidget(self.matching_files_only)
+        timestamp_layout.addWidget(self.timestamp_content)
         layout.addWidget(timestamp_group)
+        self.timestamp_collapse_button.toggled.connect(
+            self._set_timestamp_section_expanded
+        )
+        self.timestamp_collapse_button.toggled.connect(self.save_settings)
 
         self._timestamp_mode_controls = [
             self.timestamp_between,
@@ -358,12 +385,12 @@ class MainWindow(QMainWindow):
         self.agg = QRadioButton("Aggressive")
         self.agg.setObjectName("profileAggressive")
         self.agg.setToolTip(
-            "Includes all currently recognized outputs; presently the same files as Standard."
+            "Includes all Standard outputs plus master frames."
         )
         descriptions = (
             "registered, debayered, local_normalization, weights, drizzle",
-            "Conservative files plus calibrated and master",
-            "All recognized files (currently same as Standard)",
+            "Conservative files plus calibrated",
+            "Standard files plus master",
         )
         for button, description in zip(
             (self.cons, self.std, self.agg), descriptions
@@ -423,7 +450,12 @@ class MainWindow(QMainWindow):
         )
         self.delete_button.setEnabled(False)
         self.delete_button.clicked.connect(self.delete_selected)
+        self.scan_button.setMinimumWidth(140)
+        self.delete_button.setMinimumWidth(140)
         delete_layout.addWidget(self.delete_button)
+        delete_layout.insertWidget(
+            delete_layout.indexOf(self.delete_button), self.scan_button
+        )
         layout.addLayout(delete_layout)
 
         status_bar = QStatusBar()
@@ -436,6 +468,54 @@ class MainWindow(QMainWindow):
         self._restore_settings()
         self._restoring_settings = False
         self._connect_setting_widgets()
+
+    def _hair_dryer_icon(self):
+        pixmap = QPixmap(32, 32)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = self.palette().color(QPalette.ColorRole.ButtonText)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+
+        body = QPainterPath()
+        body.moveTo(6, 9)
+        body.lineTo(19, 9)
+        body.quadTo(23, 9, 25, 12)
+        body.lineTo(21, 17)
+        body.lineTo(6, 17)
+        body.closeSubpath()
+        painter.drawPath(body)
+
+        nozzle = QPainterPath()
+        nozzle.moveTo(2, 11)
+        nozzle.lineTo(6, 11)
+        nozzle.lineTo(6, 15)
+        nozzle.lineTo(2, 15)
+        nozzle.closeSubpath()
+        painter.drawPath(nozzle)
+
+        handle = QPainterPath()
+        handle.moveTo(13, 16)
+        handle.lineTo(19, 16)
+        handle.lineTo(22, 26)
+        handle.quadTo(22.5, 28, 20.5, 28)
+        handle.lineTo(15, 28)
+        handle.closeSubpath()
+        painter.drawPath(handle)
+
+        painter.setPen(color)
+        painter.drawLine(26, 12, 29, 11)
+        painter.drawLine(26, 14, 30, 14)
+        painter.drawLine(26, 16, 29, 17)
+        painter.end()
+        return QIcon(pixmap)
+
+    def _set_timestamp_section_expanded(self, expanded):
+        self.timestamp_content.setVisible(expanded)
+        self.timestamp_collapse_button.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
 
     def _create_view_menu(self):
         view_menu = self.menuBar().addMenu("&View")
@@ -498,6 +578,7 @@ class MainWindow(QMainWindow):
         self.setPalette(application.palette())
         self.centralWidget().setPalette(application.palette())
         self.menuBar().setPalette(application.palette())
+        self.scan_button.setIcon(self._hair_dryer_icon())
         if mode in self._display_actions:
             self._display_actions[mode].setChecked(True)
         self._apply_visual_polish()
@@ -727,6 +808,12 @@ class MainWindow(QMainWindow):
     def _restore_settings(self):
         show_files = self.settings.value(f"{self.SETTINGS_PREFIX}/showFilesV2", True)
         self._show_files_action.setChecked(show_files in (True, 1, "true", "1"))
+        timestamp_expanded = self.settings.value(
+            f"{self.SETTINGS_PREFIX}/timestampExpanded", True
+        )
+        self.timestamp_collapse_button.setChecked(
+            timestamp_expanded in (True, 1, "true", "1")
+        )
 
         for widget in self._setting_widgets():
             value = self.settings.value(
@@ -785,6 +872,10 @@ class MainWindow(QMainWindow):
         self.settings.setValue(
             f"{self.SETTINGS_PREFIX}/showFilesV2",
             self._show_files_action.isChecked(),
+        )
+        self.settings.setValue(
+            f"{self.SETTINGS_PREFIX}/timestampExpanded",
+            self.timestamp_collapse_button.isChecked(),
         )
         self.settings.setValue(
             f"{self.SETTINGS_PREFIX}/tableHeader", self.tree.header().saveState()

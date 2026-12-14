@@ -55,8 +55,8 @@ def test_profiles_follow_the_configured_output_policy(tmp_path):
         "weights",
         "drizzle",
     }
-    assert standard == conservative | {"calibrated", "master"}
-    assert aggressive == standard
+    assert standard == conservative | {"calibrated"}
+    assert aggressive == standard | {"master"}
 
 
 def test_scan_requires_lights_images(tmp_path):
@@ -96,7 +96,7 @@ def test_scan_uses_configured_categories_within_selected_profile(tmp_path):
 
     candidates = Scanner().scan(
         project,
-        "standard",
+        "aggressive",
         output_categories="master",
     )
 
@@ -157,7 +157,7 @@ def test_purge_rechecks_configured_output_categories(tmp_path):
     candidate = next(
         item
         for item in Scanner().scan(
-            project, "standard", output_categories="master"
+            project, "aggressive", output_categories="master"
         )
     )
 

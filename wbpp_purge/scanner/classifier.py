@@ -51,8 +51,8 @@ CONSERVATIVE = {
     "weights",
     "drizzle",
 }
-STANDARD = CONSERVATIVE | {"calibrated", "master"}
-AGGRESSIVE = STANDARD
+STANDARD = CONSERVATIVE | {"calibrated"}
+AGGRESSIVE = STANDARD | {"master"}
 PROFILES = {
     "conservative": CONSERVATIVE,
     "standard": STANDARD,
